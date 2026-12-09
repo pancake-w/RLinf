@@ -773,14 +773,36 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
         denoise_inds = denoise_inds.to(chains.device)
         batch_indices = torch.arange(batch_size, device=chains.device)
-        for idx in range(num_steps):
-            denoise_ind = denoise_inds[:, idx]
-            chains_pre = chains[batch_indices, denoise_ind]
-            chains_next = chains[batch_indices, denoise_ind + 1]
+        stochastic_step = str(self.rl_config.get("stochastic_denoise_step", "random"))
+        if not self.rl_config.get("joint_logprob") and stochastic_step == "last":
+            # Differentiably replay deterministic prefix steps (0 .. num_steps - 2)
+            # from policy-independent chains[:, 0] under current weights so gradients
+            # flow through all denoising steps and post-update PPO ratios score the
+            # exact current conditional Gaussian mean.
+            x_t = chains[:, 0]
+            last_idx = self.num_inference_timesteps - 1
+            for prefix_idx in range(last_idx):
+                prefix_ind = torch.full(
+                    (batch_size,), prefix_idx, dtype=torch.long, device=chains.device
+                )
+                x_t, _ = self.sample_mean_var_val(
+                    vl_embs=vl_embs,
+                    idx=prefix_ind,
+                    x_t=x_t,
+                    embodiment_id=embodiment_id,
+                    state_features=state_features,
+                    mode="eval",
+                    denoise_steps=self.num_inference_timesteps,
+                    compute_values=compute_values,
+                    backbone_output=backbone_output,
+                )
+            last_ind = torch.full(
+                (batch_size,), last_idx, dtype=torch.long, device=chains.device
+            )
             x_t_mean, x_t_std = self.sample_mean_var_val(
                 vl_embs=vl_embs,
-                idx=denoise_ind,
-                x_t=chains_pre,
+                idx=last_ind,
+                x_t=x_t,
                 embodiment_id=embodiment_id,
                 state_features=state_features,
                 mode="train",
@@ -788,8 +810,28 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
                 compute_values=compute_values,
                 backbone_output=backbone_output,
             )
-            log_probs = self.get_logprob_norm(chains_next, x_t_mean, x_t_std)
+            log_probs = self.get_logprob_norm(
+                chains[:, last_idx + 1], x_t_mean, x_t_std
+            )
             chains_log_probs.append(log_probs)
+        else:
+            for idx in range(num_steps):
+                denoise_ind = denoise_inds[:, idx]
+                chains_pre = chains[batch_indices, denoise_ind]
+                chains_next = chains[batch_indices, denoise_ind + 1]
+                x_t_mean, x_t_std = self.sample_mean_var_val(
+                    vl_embs=vl_embs,
+                    idx=denoise_ind,
+                    x_t=chains_pre,
+                    embodiment_id=embodiment_id,
+                    state_features=state_features,
+                    mode="train",
+                    denoise_steps=self.num_inference_timesteps,
+                    compute_values=compute_values,
+                    backbone_output=backbone_output,
+                )
+                log_probs = self.get_logprob_norm(chains_next, x_t_mean, x_t_std)
+                chains_log_probs.append(log_probs)
 
         chains_log_probs = torch.stack(chains_log_probs, dim=1)
         if compute_values and self.rl_config.get("add_value_head", False):

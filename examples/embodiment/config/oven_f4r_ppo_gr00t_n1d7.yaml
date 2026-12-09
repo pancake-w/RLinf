@@ -64,7 +64,7 @@ algorithm:
   entropy_bonus: 0.0
   clip_ratio_low: 0.1
   clip_ratio_high: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -129,7 +129,7 @@ actor:
   sft_data_path: /mnt/public2/weibingwen/Documents/r2s2r/datasets/oven/20261129-1728-data-oven-oneshot32-0mm-cal-v5-r0-50/full-dataset
   sft_micro_batch_size: 2
   sft_num_workers: 2
-  sft_task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
+  sft_task_prompt: "put the sausage in the bowl, put the bowl in the oven, and close the door"
 
   model:
     model_type: "gr00t_n1d7"
@@ -159,7 +159,7 @@ actor:
 
   optim:
     lr: 5.0e-6
-    value_lr: 1.0e-4
+    value_lr: 5.0e-6
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-08

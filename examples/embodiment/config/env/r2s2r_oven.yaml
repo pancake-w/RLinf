@@ -12,6 +12,6 @@ headless_physics_only: False
 r2s2r_root: /home/weibingwen/Documents/r2s2r/.worktrees/f4r-oven-baseline
 recipe_path: configs/learn/oven_full_oneshot32_cal.json
 failure_manifest_path: /home/weibingwen/Documents/r2s2r/outputs/f4r/20261209-f4r-oven-alpha-r1/failure_manifest.json
-task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
+task_prompt: "put the sausage in the bowl, put the bowl in the oven, and close the door"
 video_cfg:
   save_video: False

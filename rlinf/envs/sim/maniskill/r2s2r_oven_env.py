@@ -43,7 +43,7 @@ import torch
 __all__ = ["R2S2ROvenEnv"]
 
 DEFAULT_OVEN_PROMPT = (
-    "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
+    "put the sausage in the bowl, put the bowl in the oven, and close the door"
 )
 
 
@@ -305,7 +305,7 @@ class R2S2ROvenEnv(gym.Env):
         }
         return obs, infos
 
-    def _step_lane_once(self, lane_idx: int, action7: np.ndarray) -> tuple[float, bool, bool]:
+    def _step_lane_once(self, lane_idx: int, action7: np.ndarray) -> tuple[float, bool, bool, bool]:
         from r2s2r.control.controller import Command
 
         env_i = self.envs[lane_idx]
@@ -324,15 +324,19 @@ class R2S2ROvenEnv(gym.Env):
         door_rad = float(env_i.base.oven.get_qpos()[0, 0].cpu().item())
         task_ok = bool(np.asarray(env_i.base.task_success(), dtype=bool).reshape(-1)[0])
         stable_success = (res.reason[0] == "success") and task_ok and (door_rad < 0.10)
-        truncated = (not stable_success) and (
-            int(self._lane_elapsed[lane_idx].item()) >= self.max_episode_steps
-            or (bool(res.done[0]) and res.reason[0] != "success")
-        )
+        # Absorbing failures (e.g. object_off_table) and the finite-horizon 1,200-tick
+        # deadline are terminal task failures (return 0.0, NO value bootstrap). Live
+        # episodes split at the 288-tick rollout collection boundary remain dones=False
+        # so RLinf bootstraps V(s_288) cleanly.
+        absorbing_failure = (not stable_success) and bool(res.done[0]) and (res.reason[0] != "success")
+        horizon_failure = (not stable_success) and (int(self._lane_elapsed[lane_idx].item()) >= self.max_episode_steps)
+        terminated = stable_success or absorbing_failure or horizon_failure
+        truncated = False
         reward = 1.0 if stable_success else 0.0
         if stable_success:
             self._lane_success_once[lane_idx] = True
         self._lane_returns[lane_idx] += reward
-        return reward, stable_success, truncated
+        return reward, terminated, truncated, stable_success
 
     def chunk_step(self, chunk_actions: Union[torch.Tensor, np.ndarray]):
         """Execute a [num_envs, K, 7] physical_v2 action chunk with post-terminal masking."""
@@ -349,6 +353,7 @@ class R2S2ROvenEnv(gym.Env):
         chunk_rewards = torch.zeros((self._num_envs, chunk_size), dtype=torch.float32)
         raw_terms = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
         raw_truncs = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
+        raw_success = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
         executed_mask = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
         lane_done = [False] * self._num_envs
         obs_list: list[dict[str, Any]] = []
@@ -360,9 +365,10 @@ class R2S2ROvenEnv(gym.Env):
                     # Mask post-terminal chunk slots: no physics step, zero reward, executed_mask=False.
                     continue
                 executed_mask[i, k] = True
-                rew, term, trunc = self._step_lane_once(i, actions_np[i, k])
+                rew, term, trunc, is_success = self._step_lane_once(i, actions_np[i, k])
                 chunk_rewards[i, k] = rew
-                if term and not self.ignore_terminations:
+                raw_success[i, k] = is_success
+                if term and (not self.ignore_terminations or not is_success):
                     raw_terms[i, k] = True
                     lane_done[i] = True
                 elif trunc:
@@ -386,12 +392,13 @@ class R2S2ROvenEnv(gym.Env):
 
         past_terms = raw_terms.any(dim=1)
         past_truncs = raw_truncs.any(dim=1)
+        past_success = raw_success.any(dim=1)
         past_dones = torch.logical_or(past_terms, past_truncs)
 
         for i in range(self._num_envs):
             if bool(past_dones[i].item()):
                 self.total_completed_episodes += 1
-                if bool(past_terms[i].item()):
+                if bool(past_success[i].item()):
                     self.total_success_episodes += 1
                     if self._lane_crossed_boundary[i]:
                         self.cross_boundary_successes += 1
