@@ -573,8 +573,45 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 data_loader_config, framework="pytorch", shuffle=True
             )
             self.sft_iterator = iter(self.data_loader)
+            self.sft_sampler = None
             self.train_epoch = 0
             self.sft_loss_weight = self.cfg.actor.get("sft_loss_weight", 0.1)
+        elif SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D7:
+            sft_data_path = self.cfg.actor.get("sft_data_path")
+            if not sft_data_path:
+                raise ValueError(
+                    "actor.sft_data_path must be set to a local LeRobot v2.1 dataset path "
+                    "(e.g. D0) when enable_sft_co_train=True for GR00T_N1D7."
+                )
+            from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
+                DEFAULT_OVEN_PROMPT,
+                create_gr00t_aux_sft_dataloader,
+            )
+
+            unwrapped = (
+                self.model.module if hasattr(self.model, "module") else self.model
+            )
+            self.data_loader, self.sft_sampler = create_gr00t_aux_sft_dataloader(
+                dataset_dir=sft_data_path,
+                processor=unwrapped._modality_transform,
+                embodiment_tag=unwrapped.embodiment_tag,
+                batch_size=int(
+                    self.cfg.actor.get(
+                        "sft_micro_batch_size", self.cfg.actor.micro_batch_size
+                    )
+                ),
+                action_horizon=int(self.cfg.actor.model.get("num_action_chunks", 16)),
+                task_prompt=str(
+                    self.cfg.actor.get("sft_task_prompt", DEFAULT_OVEN_PROMPT)
+                ),
+                rank=self._rank,
+                world_size=self._world_size,
+                seed=int(self.cfg.actor.seed),
+                num_workers=int(self.cfg.actor.get("sft_num_workers", 2)),
+            )
+            self.sft_iterator = iter(self.data_loader)
+            self.train_epoch = 0
+            self.sft_loss_weight = float(self.cfg.actor.get("sft_loss_weight", 0.1))
         else:
             raise KeyError(
                 f"not support such model type {self.cfg.actor.model.model_type} for SFT right now."
@@ -584,21 +621,24 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self, metrics_data: dict[str, torch.Tensor], loss: torch.Tensor
     ) -> torch.Tensor:
         """
-        Train one epoch of SFT.
+        Train one micro-batch step of Aux-SFT (F4R Eq. 9: L_PPO + beta * L_SFT).
         """
         metrics_data["ppo_loss"] = loss.clone().detach().item()
 
         # Get next data batch
         try:
-            observation, actions = next(self.sft_iterator)
+            sft_batch = next(self.sft_iterator)
         except StopIteration:
             self.train_epoch += 1
-            self.data_loader.set_epoch(self.train_epoch)
+            if getattr(self, "sft_sampler", None) is not None:
+                self.sft_sampler.set_epoch(self.train_epoch)
+            elif hasattr(self.data_loader, "set_epoch"):
+                self.data_loader.set_epoch(self.train_epoch)
             self.sft_iterator = iter(self.data_loader)
-            observation, actions = next(self.sft_iterator)
+            sft_batch = next(self.sft_iterator)
 
         sft_loss = self.model(
-            data=(observation, actions),
+            data=sft_batch,
             forward_type=ForwardType.SFT,
         )
         metrics_data["sft_loss"] = sft_loss.detach().item()

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import math
 import random
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -395,27 +396,31 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         return BatchFeature(data=action_inputs)
 
     def get_logprob_norm(self, sample, mu, sigma):
-        """Gaussian log-probability of ``sample`` under ``Normal(mu, sigma)``.
+        """Gaussian log-probability of ``sample`` under ``Normal(mu, sigma)`` in FP32.
 
         Deterministic (``sigma == 0``) coordinates contribute zero log-prob.
         """
+        sample_f32 = sample.float()
+        mu_f32 = mu.float()
+        sigma_f32 = sigma.float()
         if self.rl_config.get("safe_get_logprob", False):
-            dist = Normal(loc=mu, scale=sigma)
-            return dist.log_prob(sample)
+            dist = Normal(loc=mu_f32, scale=sigma_f32.clamp(min=1e-6))
+            log_prob = dist.log_prob(sample_f32)
+            return torch.where(sigma_f32 <= 0, torch.zeros_like(log_prob), log_prob)
         else:
-            mask = sigma == 0
-            sigma_safe = torch.where(mask, torch.ones_like(sigma), sigma)
-            constant_term = -torch.log(sigma_safe) - 0.5 * torch.log(
-                2 * torch.pi * torch.ones_like(sample)
-            )
-            exponent_term = -0.5 * torch.pow((sample - mu) / sigma_safe, 2)
+            mask = sigma_f32 <= 0
+            sigma_safe = torch.where(mask, torch.ones_like(sigma_f32), sigma_f32)
+            constant_term = -torch.log(sigma_safe) - 0.5 * math.log(2.0 * math.pi)
+            exponent_term = -0.5 * torch.pow((sample_f32 - mu_f32) / sigma_safe, 2)
             log_prob = constant_term + exponent_term
             log_prob = torch.where(mask, torch.zeros_like(log_prob), log_prob)
             return log_prob
 
     def sample_noise(self, shape, device, dtype=None):
-        """Sample standard Gaussian exploration noise in bf16."""
-        return torch.normal(mean=0.0, std=1.0, size=shape, dtype=dtype, device=device)
+        """Sample standard Gaussian exploration noise (default FP32 for exact replay)."""
+        return torch.normal(
+            mean=0.0, std=1.0, size=shape, dtype=dtype or torch.float32, device=device
+        )
 
     def sample_mean_var_val(
         self,
@@ -456,15 +461,18 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
                 device
             )
 
-        t_cont = idx / float(denoise_steps)
+        t_cont = idx.float() / float(denoise_steps)
         timesteps_tensor = (
             (t_cont * self.num_timestep_buckets).to(torch.int64).to(device)
         )
+        # Cast x_t to backbone compute dtype strictly for neural forward so rollout and
+        # actor replay feed bit-identical activations while keeping SDE math in FP32.
+        x_t_in = x_t.to(dtype=vl_embs.dtype)
         action_encoder = self._get_component("action_encoder")
         action_features = (
-            action_encoder(x_t, timesteps_tensor, embodiment_id)
+            action_encoder(x_t_in, timesteps_tensor, embodiment_id)
             if action_encoder is not None
-            else x_t
+            else x_t_in
         )
         position_embedding = self._get_component("position_embedding")
         if (
@@ -510,57 +518,89 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         )
 
         timesteps = torch.linspace(
-            0, 1, denoise_steps + 1, device=device, dtype=vl_embs.dtype
+            0.0, 1.0, denoise_steps + 1, device=device, dtype=torch.float32
         )
+        x_t_f32 = x_t.float()
+        v_t_f32 = v_t.float()
         t_input = timesteps[idx]
         delta = timesteps[idx + 1] - timesteps[idx]
-        delta = delta[:, None, None].expand_as(x_t)
-        t_input = t_input[:, None, None].expand_as(x_t)
+        delta = delta[:, None, None].expand_as(x_t_f32)
+        t_input = t_input[:, None, None].expand_as(x_t_f32)
 
-        x0_pred = x_t - v_t * t_input
-        x1_pred = x_t + v_t * (1 - t_input)
+        x0_pred = x_t_f32 - v_t_f32 * t_input
+        x1_pred = x_t_f32 + v_t_f32 * (1.0 - t_input)
 
         if mode == "eval":
-            x0_weight = 1 - (t_input + delta)
+            x0_weight = 1.0 - (t_input + delta)
             x1_weight = t_input + delta
             x_t_std = torch.zeros_like(t_input)
         else:
             if self.rl_config.get("noise_method") == "flow_sde":
+                noise_level_f32 = noise_level.float()
                 sigmas = (
-                    noise_level
+                    noise_level_f32
                     * torch.sqrt(
-                        (1 - timesteps)
+                        (1.0 - timesteps)
                         / torch.where(timesteps == 0, timesteps[1], timesteps)
                     )[:-1]
                 )
-                sigma_i = sigmas[idx][:, None, None].expand_as(x_t)
+                sigma_i = sigmas[idx][:, None, None].expand_as(x_t_f32)
                 x0_weight = (
                     torch.ones_like(t_input)
                     - (t_input + delta)
-                    - sigma_i**2 * delta / (2 * (1 - t_input))
+                    - sigma_i**2 * delta / (2.0 * (1.0 - t_input).clamp(min=1e-6))
                 )
                 x1_weight = t_input + delta
                 x_t_std = torch.sqrt(delta) * sigma_i
             else:
-                x0_weight = 1 - (t_input + delta)
+                x0_weight = 1.0 - (t_input + delta)
                 x1_weight = t_input + delta
                 x_t_std = torch.zeros_like(t_input)
 
         x_t_mean = x0_pred * x0_weight + x1_pred * x1_weight
         return x_t_mean, x_t_std
 
-    def get_value(self, vl_embs, state_features):
-        """Estimate the state value from pooled VL and state features."""
+    def get_value(
+        self,
+        vl_embs: torch.Tensor,
+        state_features: torch.Tensor,
+        backbone_attention_mask: Optional[torch.Tensor] = None,
+    ):
+        """Estimate state value with padding-aware pooling over VL tokens and state."""
         bsize = vl_embs.shape[0]
-        mask_length = vl_embs.shape[1]
-        if self.rl_config.get("value_vlm_mode") == "mean_token":
-            prefix_mask = [True] * mask_length
-        elif self.rl_config.get("value_vlm_mode") == "last_token":
-            prefix_mask = [False] * (mask_length - 1) + [True] * 1
-        elif self.rl_config.get("value_vlm_mode") == "first_token":
-            prefix_mask = [True] * 1 + [False] * (mask_length - 1)
-        vl_embs_value = vl_embs[:, prefix_mask, :].mean(dim=1, keepdim=False)
+        vlm_mode = self.rl_config.get("value_vlm_mode", "mean_token")
+        if backbone_attention_mask is not None:
+            attn_mask = backbone_attention_mask.to(device=vl_embs.device, dtype=torch.bool)
+            if attn_mask.shape[1] != vl_embs.shape[1]:
+                attn_mask = attn_mask[:, : vl_embs.shape[1]]
+            if vlm_mode == "mean_token":
+                weights = attn_mask.to(dtype=vl_embs.dtype).unsqueeze(-1)
+                denom = weights.sum(dim=1).clamp(min=1.0)
+                vl_embs_value = (vl_embs * weights).sum(dim=1) / denom
+            elif vlm_mode == "last_token":
+                lengths = attn_mask.long().sum(dim=1).clamp(min=1) - 1
+                vl_embs_value = vl_embs[
+                    torch.arange(bsize, device=vl_embs.device), lengths
+                ]
+            elif vlm_mode == "first_token":
+                vl_embs_value = vl_embs[:, 0, :]
+            else:
+                weights = attn_mask.to(dtype=vl_embs.dtype).unsqueeze(-1)
+                vl_embs_value = (vl_embs * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
+        else:
+            mask_length = vl_embs.shape[1]
+            if vlm_mode == "last_token":
+                vl_embs_value = vl_embs[:, mask_length - 1, :]
+            elif vlm_mode == "first_token":
+                vl_embs_value = vl_embs[:, 0, :]
+            else:
+                vl_embs_value = vl_embs.mean(dim=1, keepdim=False)
+
         state_features_value = state_features.reshape(bsize, -1)
+        if self.rl_config.get("detach_critic_input", False):
+            vl_embs_value = vl_embs_value.detach()
+            state_features_value = state_features_value.detach()
+
         if self.rl_config.get("use_vlm_value", False):
             value_embs = vl_embs_value
         else:
@@ -597,7 +637,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         device = vl_embs.device
         x_t = torch.randn(
             size=(batch_size, self.action_horizon, self.model_action_dim),
-            dtype=vl_embs.dtype,
+            dtype=torch.float32,
             device=device,
         )
 
@@ -641,7 +681,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
             x_t = (
                 x_t_mean
-                + self.sample_noise(x_t.shape, device, dtype=x_t.dtype) * x_t_std
+                + self.sample_noise(x_t_mean.shape, device, dtype=torch.float32) * x_t_std
             )
             log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
 
@@ -654,7 +694,14 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
             :, :, : self.action_chunk, : self.env_action_dim
         ]
         if compute_values and self.rl_config.get("add_value_head", False):
-            values = self.get_value(vl_embs, state_features)
+            attn_mask = (
+                backbone_output.backbone_attention_mask
+                if hasattr(backbone_output, "backbone_attention_mask")
+                else None
+            )
+            values = self.get_value(
+                vl_embs, state_features, backbone_attention_mask=attn_mask
+            )
             values = values[:, None]
         else:
             values = torch.zeros((batch_size, 1), device=device, dtype=vl_embs.dtype)
@@ -697,7 +744,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
         chains_log_probs = []
         if self.rl_config.get("joint_logprob"):
-            num_steps = getattr(self.config, "num_steps", 1)
+            num_steps = self.num_inference_timesteps
             initial_log_prob = self.get_logprob_norm(
                 chains[:, 0],
                 torch.zeros_like(chains[:, 0]),
@@ -729,7 +776,14 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
         chains_log_probs = torch.stack(chains_log_probs, dim=1)
         if compute_values and self.rl_config.get("add_value_head", False):
-            chains_values = self.get_value(vl_embs, state_features)
+            attn_mask = (
+                backbone_output.backbone_attention_mask
+                if hasattr(backbone_output, "backbone_attention_mask")
+                else None
+            )
+            chains_values = self.get_value(
+                vl_embs, state_features, backbone_attention_mask=attn_mask
+            )
             chains_values = chains_values[:, None]
         else:
             chains_values = torch.zeros(
@@ -917,8 +971,35 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
+        elif forward_type == ForwardType.SFT:
+            return self.sft_forward(**kwargs)
         else:
-            raise NotImplementedError
+            raise NotImplementedError(f"Unsupported forward_type={forward_type!r}")
+
+    def sft_forward(self, data: dict[str, Any], **kwargs) -> torch.Tensor:
+        """Auxiliary masked flow-matching SFT forward pass for F4R Stage II (Eq. 9).
+
+        Delegates directly to upstream ``Gr00tN1d7ActionHead.forward`` so action padding
+        masks, state dropout, and velocity MSE match GR00T N1.7 Stage I SFT bit-for-bit.
+        """
+        del kwargs
+        device = next(self.parameters()).device
+        raw = data["inputs"] if (isinstance(data, (dict, BatchFeature)) and "inputs" in data and isinstance(data["inputs"], dict)) else data
+        batch: dict[str, Any] = {}
+        for key, value in raw.items():
+            if torch.is_tensor(value):
+                t = value.to(device=device)
+                if t.dtype == torch.float32:
+                    t = t.to(dtype=self.compute_dtype)
+                batch[key] = t
+            else:
+                batch[key] = value
+        backbone_inputs, action_inputs = self.prepare_input(batch)
+        backbone_outputs = self.backbone(backbone_inputs)
+        action_outputs = Gr00tN1d7ActionHead.forward(
+            self.action_head, backbone_outputs, action_inputs
+        )
+        return action_outputs["loss"].float()
 
     def default_forward(
         self,
@@ -1007,6 +1088,66 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         raw_action = self._apply_exploration_noise(raw_action, mode)
         return raw_action, result
 
+    def export_deployment_checkpoint(
+        self,
+        out_dir: str | Path,
+        *,
+        source_checkpoint_dir: str | Path | None = None,
+    ) -> Path:
+        """Export a clean Gr00tN1d7 deployment checkpoint reloadable natively by serve_groot.py.
+
+        Strips RL-only ``action_head.value_head.*`` keys and copies frozen processor /
+        statistics / experiment_cfg metadata verbatim from ``source_checkpoint_dir``.
+        """
+        import shutil
+
+        out_path = Path(out_dir).expanduser().resolve()
+        out_path.mkdir(parents=True, exist_ok=True)
+        src_path = Path(source_checkpoint_dir or self.model_path).expanduser().resolve()
+
+        clean_state = {
+            k: v.detach().cpu()
+            for k, v in self.state_dict().items()
+            if not k.startswith("action_head.value_head.")
+            and not k.startswith("action_head.reinflow_explore_noise_net.")
+        }
+        Gr00tN1d7.save_pretrained(self, str(out_path), state_dict=clean_state)
+
+        for fname in (
+            "processor_config.json",
+            "statistics.json",
+            "embodiment_id.json",
+            "preprocessor_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "chat_template.jinja",
+            "video_preprocessor_config.json",
+        ):
+            src_f = src_path / fname
+            if src_f.is_file() and not (out_path / fname).exists():
+                shutil.copy2(src_f, out_path / fname)
+        for dname in ("processor", "experiment_cfg"):
+            src_d = src_path / dname
+            dst_d = out_path / dname
+            if src_d.is_dir() and not dst_d.exists():
+                shutil.copytree(src_d, dst_d)
+        # Preserve r2s2r_task_prompt and custom keys from source config.json.
+        src_cfg_file = src_path / "config.json"
+        dst_cfg_file = out_path / "config.json"
+        if src_cfg_file.is_file() and dst_cfg_file.is_file():
+            src_cfg = json.loads(src_cfg_file.read_text())
+            dst_cfg = json.loads(dst_cfg_file.read_text())
+            for k in ("r2s2r_task_prompt", "r2s2r_image_only", "r2s2r_action_convention"):
+                if k in src_cfg and k not in dst_cfg:
+                    dst_cfg[k] = src_cfg[k]
+            dst_cfg["architectures"] = ["Gr00tN1d7"]
+            dst_cfg_file.write_text(json.dumps(dst_cfg, indent=2) + "\n")
+        return out_path
+
     @staticmethod
     def _coerce_observation_values_to_numpy(
         observation: dict[str, Any],
@@ -1085,12 +1226,21 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         raw_action: np.ndarray | torch.Tensor,
         mode: Literal["train", "eval"],
     ) -> np.ndarray | torch.Tensor:
-        """Optionally perturb actions with clipped Gaussian noise during training."""
+        """Optionally perturb actions with clipped Gaussian noise during training.
+
+        Defaults to 0.0 (disabled) and forbids non-zero post-decode noise on physical_v2
+        ``r2s2r_oven`` actions where 0.1 would inject an unscored 10 cm offset.
+        """
         if mode != "train":
             return raw_action
 
-        noise_scale = float(self.action_head.rl_config.get("action_noise_scale", 0.1))
-        if noise_scale <= 0:
+        noise_scale = float(self.action_head.rl_config.get("action_noise_scale", 0.0))
+        if self.obs_converter_type == "r2s2r_oven" and noise_scale > 0.0:
+            raise ValueError(
+                f"Post-decode action_noise_scale={noise_scale} is forbidden for physical_v2 "
+                "r2s2r_oven (set rl_head_config.action_noise_scale=0.0)."
+            )
+        if noise_scale <= 0.0:
             return raw_action
 
         is_numpy = isinstance(raw_action, np.ndarray)

@@ -208,10 +208,71 @@ def convert_to_isaaclab_stack_cube_action(
     return action_array
 
 
+def convert_r2s2r_oven_obs_to_gr00t_format(env_obs):
+    """Convert calibrated r2s2r Oven observations to GR00T N1.7 libero_sim physical_v2 format.
+
+    Preserves native 480x640 dual-view uint8 RGB frames, 7-dim robot-base EEF + jaw state
+    (matching r2s2r.data.convention.groot_observation), and the fixed training prompt.
+    """
+    groot_obs = {}
+    main_imgs = env_obs["main_images"]
+    wrist_imgs = env_obs["wrist_images"]
+    states = env_obs["states"]
+    if isinstance(main_imgs, torch.Tensor):
+        main_imgs = main_imgs.detach().cpu().numpy()
+    if isinstance(wrist_imgs, torch.Tensor):
+        wrist_imgs = wrist_imgs.detach().cpu().numpy()
+    if isinstance(states, torch.Tensor):
+        states = states.detach().cpu().float().numpy()
+
+    groot_obs["video.image"] = np.asarray(main_imgs, dtype=np.uint8)[:, None, ...]
+    groot_obs["video.wrist_image"] = np.asarray(wrist_imgs, dtype=np.uint8)[:, None, ...]
+    states_t = np.asarray(states, dtype=np.float32)[:, None, :]
+    groot_obs["state.x"] = states_t[:, :, 0:1]
+    groot_obs["state.y"] = states_t[:, :, 1:2]
+    groot_obs["state.z"] = states_t[:, :, 2:3]
+    groot_obs["state.roll"] = states_t[:, :, 3:4]
+    groot_obs["state.pitch"] = states_t[:, :, 4:5]
+    groot_obs["state.yaw"] = states_t[:, :, 5:6]
+    groot_obs["state.gripper"] = states_t[:, :, 6:7]
+    groot_obs["annotation.human.action.task_description"] = list(
+        env_obs["task_descriptions"]
+    )
+    return groot_obs
+
+
+def convert_to_r2s2r_oven_action_n1d7(
+    action_chunk: dict[str, np.ndarray],
+    chunk_size: int = 16,
+) -> np.ndarray:
+    """Convert decoded GR00T N1.7 action dict directly to physical_v2 [B, K, 7].
+
+    Does NOT apply LIBERO gripper sign-flipping; matches r2s2r serve_groot.py and
+    r2s2r.data.convention.command_from_rows tick-for-tick (gripper_open = raw > 0.5).
+    """
+    keys_plain = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
+    keys_prefixed = tuple(f"action.{k}" for k in keys_plain)
+    if all(k in action_chunk for k in keys_plain):
+        arr = np.concatenate(
+            [np.asarray(action_chunk[k])[:, :chunk_size] for k in keys_plain], axis=-1
+        )
+    elif all(k in action_chunk for k in keys_prefixed):
+        arr = np.concatenate(
+            [np.asarray(action_chunk[k])[:, :chunk_size] for k in keys_prefixed],
+            axis=-1,
+        )
+    else:
+        arr = convert_to_libero_action_n1d7(action_chunk, chunk_size=chunk_size)
+    if arr.shape[-1] != 7:
+        raise ValueError(f"Expected 7-dim physical_v2 action, got {arr.shape[-1]}")
+    return arr.astype(np.float32, copy=False)
+
+
 OBS_CONVERSION = {
     "maniskill": convert_maniskill_obs_to_gr00t_format,
     "libero": convert_libero_obs_to_gr00t_format,
     "isaaclab_stack_cube": convert_libero_obs_to_gr00t_format,
+    "r2s2r_oven": convert_r2s2r_oven_obs_to_gr00t_format,
 }
 
 ACTION_CONVERSION_N1D5 = {
@@ -230,6 +291,7 @@ ACTION_CONVERSION_N1D7 = {
     "libero": convert_to_libero_action_n1d7,
     "maniskill": convert_to_maniskill_action,
     "isaaclab_stack_cube": convert_to_isaaclab_stack_cube_action,
+    "r2s2r_oven": convert_to_r2s2r_oven_action_n1d7,
 }
 
 

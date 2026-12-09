@@ -77,6 +77,11 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
     _action_dim = cfg.get("action_dim")
     if _action_dim is not None:
         config.action_dim = _action_dim
+    # Allow RL YAML to explicitly override checkpoint SFT freeze flags (e.g. F4R Table S13
+    # full-policy + value-head PPO from a frozen-backbone CT-20k checkpoint).
+    for tune_key in ("tune_llm", "tune_visual", "tune_projector", "tune_diffusion_model"):
+        if cfg.get(tune_key) is not None:
+            setattr(config, tune_key, bool(cfg.get(tune_key)))
 
     backbone_model_path = OmegaConf.select(cfg, "backbone_model_path", default=None)
 

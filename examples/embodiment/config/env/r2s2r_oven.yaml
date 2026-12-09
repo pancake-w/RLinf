@@ -1,0 +1,17 @@
+env_type: r2s2r_oven
+seed: 2026160000
+total_num_envs: 256
+group_size: 1
+auto_reset: True
+ignore_terminations: False
+max_episode_steps: 1200
+max_steps_per_rollout_epoch: 288
+samples_per_pixel: 16
+render_every_substep: False
+headless_physics_only: False
+r2s2r_root: /home/weibingwen/Documents/r2s2r/.worktrees/f4r-oven-baseline
+recipe_path: configs/learn/oven_full_oneshot32_cal.json
+failure_manifest_path: /home/weibingwen/Documents/r2s2r/outputs/f4r/20261209-f4r-oven-alpha-r1/failure_manifest.json
+task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
+video_cfg:
+  save_video: False

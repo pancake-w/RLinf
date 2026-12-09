@@ -1,0 +1,181 @@
+# F4R Stage II PPO + Aux-SFT config for calibrated ManiSkill Oven + GR00T N1.7
+# Locked specification: docs/design/f4r-oven-baseline-reproduction-20261209.md §§3.3, 5 M3-M4
+#   - Parent checkpoint: finished Stage I CT-20k (Option A; fresh PPO optimizer)
+#   - Budget: 256 envs x 18 chunks (288 ticks) = 4,608 chunks/update x 200 updates = 921,600 decisions
+#   - Persistent episodes across 288-tick update boundaries (auto_reset=True)
+#   - Table S13 hyperparams: lr=5e-6, clip=[0.9, 1.2], gamma=0.99, gae_lambda=0.95,
+#     entropy=0.0, kl_beta=0.0, update_epoch=2, clip_grad=1.0, full policy + value head
+#   - Aux-SFT: beta=0.1 on D0 base demonstrations (ForwardType.SFT)
+
+defaults:
+  - env/r2s2r_oven@env.train
+  - env/r2s2r_oven@env.eval
+  - model/gr00t_n1d7@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: "../results"
+    project_name: r2s2r-f4r-stage2-ppo
+    experiment_name: "f4r-oven-alpha-r1-stage2-ppo-from-ct20k"
+    logger_backends: ["wandb", "tensorboard"]
+
+  max_epochs: 200
+  max_steps: -1
+
+  only_eval: False
+  val_check_interval: 50
+  save_interval: 50
+
+  resume_dir: null
+  ckpt_path: null
+
+algorithm:
+  normalize_advantages: True
+  kl_penalty: kl
+  group_size: 1
+  reward_coef: 1.0
+  rollout_epoch: 1
+  eval_rollout_epoch: 1
+  reward_type: chunk_level
+  logprob_type: chunk_level
+  entropy_type: chunk_level
+
+  update_epoch: 2
+  adv_type: gae
+  loss_type: actor_critic
+  loss_agg_func: "token-mean"
+  kl_beta: 0.0
+  entropy_bonus: 0.0
+  clip_ratio_low: 0.1
+  clip_ratio_high: 0.2
+  clip_ratio_c: 3.0
+  value_clip: 0.2
+  huber_delta: 10.0
+
+  gamma: 0.99
+  gae_lambda: 0.95
+
+  filter_rewards: False
+  sampling_params:
+    do_sample: True
+    temperature_train: 1.0
+    temperature_eval: 0.6
+    top_k: 50
+    top_p: 1.0
+    repetition_penalty: 1.0
+    add_BOS: False
+
+  length_params:
+    max_new_token: null
+    max_length: 1024
+    min_length: 1
+
+env:
+  group_name: "EnvGroup"
+  train:
+    total_num_envs: 256
+    max_episode_steps: 1200
+    max_steps_per_rollout_epoch: 288
+    auto_reset: True
+    ignore_terminations: False
+  eval:
+    total_num_envs: 8
+    group_size: 1
+    auto_reset: True
+    ignore_terminations: False
+    max_episode_steps: 1200
+    max_steps_per_rollout_epoch: 1200
+    is_eval: True
+    failure_manifest_path: null
+
+rollout:
+  group_name: "RolloutGroup"
+  backend: "huggingface"
+  enable_offload: True
+  pipeline_stage_num: 1
+
+  model:
+    model_path: ${actor.model.model_path}
+    backbone_model_path: ${actor.model.backbone_model_path}
+    precision: ${actor.model.precision}
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 2
+  global_batch_size: 64
+  seed: 42
+  enable_offload: True
+
+  # F4R Eq. 9 Aux-SFT on D0 base pool (beta=0.1, single combination)
+  enable_sft_co_train: True
+  sft_loss_weight: 0.1
+  sft_data_path: /mnt/public2/weibingwen/Documents/r2s2r/datasets/oven/20261129-1728-data-oven-oneshot32-0mm-cal-v5-r0-50/full-dataset
+  sft_micro_batch_size: 2
+  sft_num_workers: 2
+  sft_task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
+
+  model:
+    model_type: "gr00t_n1d7"
+    model_path: /path/to/CT-20k-checkpoint
+    backbone_model_path: /home/weibingwen/Documents/r2s2r/outputs/models/Cosmos-Reason2-2B
+    obs_converter_type: "r2s2r_oven"
+    embodiment_tag: "libero_sim"
+    is_lora: false
+    # F4R Table S13 full-policy + value head PPO (overrides CT-20k frozen-VLM SFT flags)
+    tune_llm: true
+    tune_visual: true
+    tune_projector: true
+    tune_diffusion_model: true
+    add_value_head: True
+    num_action_chunks: 16
+    denoising_steps: 4
+    rl_head_config:
+      action_noise_scale: 0.0
+      noise_method: "flow_sde"
+      noise_level: 0.5
+      joint_logprob: False
+      detach_critic_input: True
+      value_vlm_mode: "mean_token"
+
+  optim:
+    lr: 5.0e-6
+    value_lr: 1.0e-4
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 0.01
+    clip_grad: 1.0
+    critic_warmup_steps: 0
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "full_shard"
+    gradient_checkpointing: True
+    use_orig_params: True
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

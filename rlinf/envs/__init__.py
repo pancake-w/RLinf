@@ -25,6 +25,7 @@ install_robosuite_egl_device_shim()
 class SupportedEnvType(Enum):
     MANISKILL = "maniskill"
     MANISKILL_RLT = "maniskill_rlt"
+    R2S2R_OVEN = "r2s2r_oven"
     LIBERO = "libero"
     ROBOTWIN = "robotwin"
     ISAACLAB = "isaaclab"
@@ -103,6 +104,10 @@ def get_env_cls(env_type: str, env_cfg=None):
         from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
 
         return ManiskillRLTEnv
+    elif env_type == SupportedEnvType.R2S2R_OVEN:
+        from rlinf.envs.sim.maniskill.r2s2r_oven_env import R2S2ROvenEnv
+
+        return R2S2ROvenEnv
     elif env_type == SupportedEnvType.LIBERO:
         from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
