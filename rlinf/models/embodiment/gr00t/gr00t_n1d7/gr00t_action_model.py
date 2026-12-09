@@ -1202,7 +1202,12 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         env_obs = dict(env_obs)
         if self.obs_converter_type == "r2s2r_oven":
             # Preserve exact FP32 raw states prior to normalization to match serve_groot.py.
-            env_obs["states"] = env_obs["states"].cpu().float()
+            st = env_obs["states"]
+            env_obs["states"] = (
+                st.detach().cpu().float()
+                if torch.is_tensor(st)
+                else torch.as_tensor(st, dtype=torch.float32)
+            )
         else:
             env_obs["states"] = env_obs["states"].to(torch.bfloat16)
             env_obs["states"] = env_obs["states"].cpu().float()

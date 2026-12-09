@@ -402,9 +402,16 @@ class R2S2ROvenEnv(gym.Env):
                 },
             }
             done_indices = [i for i in range(self._num_envs) if bool(past_dones[i].item())]
+            post_reset_obs = {
+                k: (v.clone() if isinstance(v, torch.Tensor) else list(v))
+                for k, v in obs_list[-1].items()
+            }
             for lane_i in done_indices:
                 self._reset_lane(lane_i)
-            post_reset_obs = self._pack_obs(render_images=True)
+                m, w, s = self._observe_lane(lane_i, render_images=True)
+                post_reset_obs["main_images"][lane_i] = torch.from_numpy(m)
+                post_reset_obs["wrist_images"][lane_i] = torch.from_numpy(w)
+                post_reset_obs["states"][lane_i] = torch.from_numpy(s)
             obs_list[-1] = post_reset_obs
             infos_list[-1]["final_observation"] = final_obs
             infos_list[-1]["final_info"] = final_info
