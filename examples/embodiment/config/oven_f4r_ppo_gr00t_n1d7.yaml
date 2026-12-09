@@ -130,7 +130,7 @@ actor:
   sft_data_path: /mnt/public2/weibingwen/Documents/r2s2r/datasets/oven/20261129-1728-data-oven-oneshot32-0mm-cal-v5-r0-50/full-dataset
   sft_micro_batch_size: 2
   sft_num_workers: 2
-  sft_task_prompt: "put the sausage in the bowl, put the bowl in the oven, and close the door"
+  sft_task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
 
   model:
     model_type: "gr00t_n1d7"

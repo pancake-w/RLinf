@@ -43,7 +43,7 @@ import torch
 __all__ = ["R2S2ROvenEnv"]
 
 DEFAULT_OVEN_PROMPT = (
-    "put the sausage in the bowl, put the bowl in the oven, and close the door"
+    "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
 )
 
 
