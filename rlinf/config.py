@@ -1248,16 +1248,17 @@ def validate_embodied_cfg(cfg):
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
-        # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
-        # action-token layout. GR00T rescores inside its training forward.
+        # the OpenVLA family and LingBot-VLA V2. OpenPI and GR00T N1.7 already
+        # return the [B, C, D] action-chunk layout.
         assert model_type in [
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
             SupportedModel.OPENPI,
             SupportedModel.LINGBOTVLAV2,
+            SupportedModel.GR00T_N1D7,
         ], (
             f"algorithm.recompute_logprobs supports "
-            f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value]}, "
+            f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value, SupportedModel.GR00T_N1D7.value]}, "
             f"got '{model_cfg.model_type}'."
         )
         assert algorithm_cfg.get("adv_type", None) != "opd", (
