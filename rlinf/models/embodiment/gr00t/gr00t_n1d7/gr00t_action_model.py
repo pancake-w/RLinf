@@ -1141,15 +1141,11 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             "logprob_mask": logprob_mask,
         }
 
-    @torch.no_grad()
-    def predict_action_batch(
+    def _predict_action_batch_single(
         self,
         env_obs,
         mode: Literal["train", "eval"] = "train",
-        **kwargs,
     ):
-        """Rollout entry point: produce env-ready actions and RL bookkeeping."""
-        del kwargs
         observations, obs_copy, is_batch = self._prepare_rollout_observation(env_obs)
         normalized_action, result = self._predict_normalized_action(obs_copy, mode)
         unnormalized_action = self._get_unnormalized_action(
@@ -1166,6 +1162,79 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         )
         raw_action = self._apply_exploration_noise(raw_action, mode)
         return raw_action, result
+
+    @staticmethod
+    def _slice_env_obs(env_obs: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+        sub: dict[str, Any] = {}
+        for k, v in env_obs.items():
+            if torch.is_tensor(v) or isinstance(v, np.ndarray):
+                sub[k] = v[start:end]
+            elif isinstance(v, list):
+                sub[k] = v[start:end]
+            elif isinstance(v, tuple):
+                sub[k] = v[start:end]
+            else:
+                sub[k] = v
+        return sub
+
+    @classmethod
+    def _concat_rollout_values(cls, vals: list[Any]) -> Any:
+        first = vals[0]
+        if torch.is_tensor(first):
+            return torch.cat(vals, dim=0)
+        if isinstance(first, np.ndarray):
+            return np.concatenate(vals, axis=0)
+        if isinstance(first, dict):
+            return {
+                k: cls._concat_rollout_values([v[k] for v in vals])
+                for k in first.keys()
+            }
+        if isinstance(first, list):
+            out = []
+            for v in vals:
+                out.extend(v)
+            return out
+        return first
+
+    @torch.no_grad()
+    def predict_action_batch(
+        self,
+        env_obs,
+        mode: Literal["train", "eval"] = "train",
+        **kwargs,
+    ):
+        """Rollout entry point: produce env-ready actions and RL bookkeeping."""
+        del kwargs
+        rollout_mbs = self.action_head.rl_config.get("rollout_micro_batch_size", None)
+        if (
+            rollout_mbs is not None
+            and int(rollout_mbs) > 0
+            and isinstance(env_obs, dict)
+        ):
+            mbs = int(rollout_mbs)
+            bsize = None
+            for key in ("states", "main_images", "task_descriptions"):
+                val = env_obs.get(key)
+                if torch.is_tensor(val) or isinstance(val, np.ndarray):
+                    if val.ndim >= 2:
+                        bsize = int(val.shape[0])
+                        break
+                elif isinstance(val, (list, tuple)) and len(val) > 0:
+                    bsize = len(val)
+                    break
+            if bsize is not None and bsize > mbs and (bsize % mbs == 0):
+                actions_parts = []
+                results_parts = []
+                for start in range(0, bsize, mbs):
+                    sub_obs = self._slice_env_obs(env_obs, start, start + mbs)
+                    act_i, res_i = self._predict_action_batch_single(sub_obs, mode=mode)
+                    actions_parts.append(act_i)
+                    results_parts.append(res_i)
+                return (
+                    self._concat_rollout_values(actions_parts),
+                    self._concat_rollout_values(results_parts),
+                )
+        return self._predict_action_batch_single(env_obs, mode=mode)
 
     def export_deployment_checkpoint(
         self,
