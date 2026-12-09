@@ -696,9 +696,20 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
         x_0 = x_t
         chains = torch.stack(chains, dim=1)
-        log_probs = torch.stack(log_probs, dim=1)[
+        log_probs_all = torch.stack(log_probs, dim=1)[
             :, :, : self.action_chunk, : self.env_action_dim
         ]
+        # Reduce denoising-step axis so rollout prev_logprobs matches RLinf's canonical
+        # [B, C, D] contract (required by TrajectoryStep.from_parts executed_mask and
+        # recompute_prev_logprobs).
+        if self.rl_config.get("joint_logprob"):
+            prev_logprobs = log_probs_all.mean(dim=1).float()
+        elif mode == "train":
+            prev_logprobs = log_probs_all[
+                torch.arange(batch_size, device=device), denoise_inds[:, 0]
+            ].float()
+        else:
+            prev_logprobs = log_probs_all[:, -1].float()
         if compute_values and self.rl_config.get("add_value_head", False):
             attn_mask = (
                 backbone_output.backbone_attention_mask
@@ -716,7 +727,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
             "actions": x_0,
             "action_pred": x_0,
             "chains": chains,
-            "prev_logprobs": log_probs,
+            "prev_logprobs": prev_logprobs,
             "prev_values": values,
             "denoise_inds": denoise_inds,
         }
@@ -964,7 +975,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
 
     def eval(self):
         self._modality_transform.eval()
-        super().eval()
+        return super().eval()
 
     @staticmethod
     def _check_state_is_batched(obs: dict[str, Any]) -> bool:
@@ -1042,24 +1053,29 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             : self.action_head.action_chunk,
             : self.valid_action_dim,
         ]
+        prev_logprobs = kwargs.get("prev_logprobs")
         if self.action_head.rl_config.get("joint_logprob"):
             log_probs = log_probs.mean(dim=1)
-            prev_logprobs = kwargs["prev_logprobs"].mean(dim=1)
+            if prev_logprobs is not None and prev_logprobs.ndim == 4:
+                prev_logprobs = prev_logprobs.mean(dim=1)
         else:
             bsize = log_probs.shape[0]
             log_probs = log_probs[:, 0]
-            prev_logprobs = kwargs["prev_logprobs"]
-            prev_logprobs = prev_logprobs[
-                torch.arange(bsize, device=prev_logprobs.device),
-                denoise_inds[:, 0].to(device=prev_logprobs.device),
-                : self.action_head.action_chunk,
-                : self.valid_action_dim,
-            ]
+            if prev_logprobs is not None and prev_logprobs.ndim == 4:
+                prev_logprobs = prev_logprobs[
+                    torch.arange(bsize, device=prev_logprobs.device),
+                    denoise_inds[:, 0].to(device=prev_logprobs.device),
+                    : self.action_head.action_chunk,
+                    : self.valid_action_dim,
+                ]
         value_t = value_t.mean(dim=-1, keepdim=False)
 
         env_action_dim = self.action_dim
         log_probs = log_probs[..., :env_action_dim].float()
-        prev_logprobs = prev_logprobs[..., :env_action_dim].float()
+        if prev_logprobs is not None:
+            prev_logprobs = prev_logprobs[
+                :, : self.action_head.action_chunk, :env_action_dim
+            ].float()
 
         logprob_mask = None
         executed_mask = forward_inputs.get("executed_mask")
@@ -1069,9 +1085,10 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
                 exec_m = exec_m.unsqueeze(-1)
             exec_m = exec_m[:, : log_probs.shape[1], :].expand_as(log_probs)
             log_probs = torch.where(exec_m, log_probs, torch.zeros_like(log_probs))
-            prev_logprobs = torch.where(
-                exec_m, prev_logprobs, torch.zeros_like(prev_logprobs)
-            )
+            if prev_logprobs is not None:
+                prev_logprobs = torch.where(
+                    exec_m, prev_logprobs, torch.zeros_like(prev_logprobs)
+                )
             logprob_mask = exec_m
 
         return {

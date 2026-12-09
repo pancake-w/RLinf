@@ -147,25 +147,46 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.offload_optimizer()
 
     def save_checkpoint(self, save_base_path, step):
-        super().save_checkpoint(save_base_path, step)
-        if SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D7:
-            full_sd = self.get_model_state_dict(cpu_offload=True, full_state_dict=True)
-            if self._rank == 0:
-                from pathlib import Path
+        is_gr00t_n1d7 = (
+            SupportedModel(self.cfg.actor.model.model_type)
+            == SupportedModel.GR00T_N1D7
+        )
+        restore_weight_offload = self.is_weight_offloaded
+        if is_gr00t_n1d7 and restore_weight_offload:
+            self.load_param_and_grad(self.device)
+        try:
+            super().save_checkpoint(save_base_path, step)
+            if is_gr00t_n1d7:
+                # Shards stay CUDA-resident here so full-state FSDP gather succeeds
+                # without triggering a second CPU<->GPU reload cycle.
+                full_sd = self.get_model_state_dict(
+                    cpu_offload=True, full_state_dict=True
+                )
+                if self._rank == 0:
+                    from pathlib import Path
 
-                unwrapped = (
-                    self.model.module if hasattr(self.model, "module") else self.model
-                )
-                deploy_dir = Path(save_base_path) / "actor" / "deploy_gr00t"
-                unwrapped.export_deployment_checkpoint(
-                    deploy_dir,
-                    source_checkpoint_dir=self.cfg.actor.model.model_path,
-                    state_dict=full_sd,
-                )
-                self.logger.info(
-                    "Exported native serve_groot.py deployment checkpoint -> %s",
-                    deploy_dir,
-                )
+                    unwrapped = (
+                        self.model.module
+                        if hasattr(self.model, "module")
+                        else self.model
+                    )
+                    deploy_dir = Path(save_base_path) / "actor" / "deploy_gr00t"
+                    unwrapped.export_deployment_checkpoint(
+                        deploy_dir,
+                        source_checkpoint_dir=self.cfg.actor.model.model_path,
+                        state_dict=full_sd,
+                    )
+                    self.logger.info(
+                        "Exported native serve_groot.py deployment checkpoint -> %s",
+                        deploy_dir,
+                    )
+        finally:
+            if (
+                is_gr00t_n1d7
+                and restore_weight_offload
+                and not self.is_weight_offloaded
+            ):
+                self.offload_param_and_grad()
 
     def model_provider_func(self) -> nn.Module:
         model = get_model(self.cfg.actor.model)
