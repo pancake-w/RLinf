@@ -163,6 +163,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     cpu_offload=True, full_state_dict=True
                 )
                 if self._rank == 0:
+                    import gc
                     from pathlib import Path
 
                     unwrapped = (
@@ -170,12 +171,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         if hasattr(self.model, "module")
                         else self.model
                     )
-                    deploy_dir = Path(save_base_path) / "actor" / "deploy_gr00t"
+                    base_path = Path(save_base_path)
+                    deploy_dir = (
+                        base_path / "deploy_gr00t"
+                        if base_path.name == "actor"
+                        else base_path / "actor" / "deploy_gr00t"
+                    )
                     unwrapped.export_deployment_checkpoint(
                         deploy_dir,
                         source_checkpoint_dir=self.cfg.actor.model.model_path,
                         state_dict=full_sd,
                     )
+                    del full_sd
+                    gc.collect()
                     self.logger.info(
                         "Exported native serve_groot.py deployment checkpoint -> %s",
                         deploy_dir,

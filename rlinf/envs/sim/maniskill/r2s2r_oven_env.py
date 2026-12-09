@@ -29,7 +29,9 @@ Implements docs/design/f4r-oven-baseline-reproduction-20261209.md §5 M3:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -67,6 +69,16 @@ def _to_hwc_u8(arr: Any) -> np.ndarray:
     if a.dtype != np.uint8:
         a = np.clip(a, 0, 255).astype(np.uint8)
     return np.ascontiguousarray(a)
+
+
+@contextmanager
+def _pushd(target: Path):
+    prev = Path.cwd()
+    os.chdir(target)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
 
 
 class R2S2ROvenEnv(gym.Env):
@@ -138,27 +150,28 @@ class R2S2ROvenEnv(gym.Env):
         self.total_physics_steps = 0
 
     def _create_single_env(self):
-        if self.headless_physics_only:
-            analysis_dir = str(self.r2s2r_root / "scripts" / "analysis")
-            if analysis_dir not in sys.path:
-                sys.path.insert(0, analysis_dir)
-            import restore_oven_owner_marks as rom
+        with _pushd(self.r2s2r_root):
+            if self.headless_physics_only:
+                analysis_dir = str(self.r2s2r_root / "scripts" / "analysis")
+                if analysis_dir not in sys.path:
+                    sys.path.insert(0, analysis_dir)
+                import restore_oven_owner_marks as rom
 
-            env = rom.make_headless()
+                env = rom.make_headless()
+                env.reset(seed=self.seed)
+                return env
+
+            from r2s2r.learn.agent_teacher.bootstrap import make_env
+
+            env = make_env(
+                self.recipe,
+                render=True,
+                num_envs=1,
+                samples_per_pixel=self.samples_per_pixel,
+                horizon_steps=self.max_episode_steps,
+            )
             env.reset(seed=self.seed)
             return env
-
-        from r2s2r.learn.agent_teacher.bootstrap import make_env
-
-        env = make_env(
-            self.recipe,
-            render=True,
-            num_envs=1,
-            samples_per_pixel=self.samples_per_pixel,
-            horizon_steps=self.max_episode_steps,
-        )
-        env.reset(seed=self.seed)
-        return env
 
     @property
     def num_envs(self) -> int:
