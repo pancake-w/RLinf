@@ -100,7 +100,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         self.enable_sft_co_train = cfg.actor.get("enable_sft_co_train", False)
         self.version = 0
-        if self.enable_sft_co_train:
+        self._deferred_sft_loader = (
+            self.enable_sft_co_train
+            and SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D7
+        )
+        if self.enable_sft_co_train and not self._deferred_sft_loader:
             self._build_sft_data_loader()
 
         # create weight syncer
@@ -134,10 +138,34 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        if self._deferred_sft_loader:
+            self._build_sft_data_loader()
+            self._deferred_sft_loader = False
 
         if self.enable_offload:
             self.offload_param_and_grad()
             self.offload_optimizer()
+
+    def save_checkpoint(self, save_base_path, step):
+        super().save_checkpoint(save_base_path, step)
+        if SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D7:
+            full_sd = self.get_model_state_dict(cpu_offload=True, full_state_dict=True)
+            if self._rank == 0:
+                from pathlib import Path
+
+                unwrapped = (
+                    self.model.module if hasattr(self.model, "module") else self.model
+                )
+                deploy_dir = Path(save_base_path) / "actor" / "deploy_gr00t"
+                unwrapped.export_deployment_checkpoint(
+                    deploy_dir,
+                    source_checkpoint_dir=self.cfg.actor.model.model_path,
+                    state_dict=full_sd,
+                )
+                self.logger.info(
+                    "Exported native serve_groot.py deployment checkpoint -> %s",
+                    deploy_dir,
+                )
 
     def model_provider_func(self) -> nn.Module:
         model = get_model(self.cfg.actor.model)
@@ -593,6 +621,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
             self.data_loader, self.sft_sampler = create_gr00t_aux_sft_dataloader(
                 dataset_dir=sft_data_path,
+                model_path=self.cfg.actor.model.model_path,
+                backbone_model_path=self.cfg.actor.model.get("backbone_model_path"),
                 processor=unwrapped._modality_transform,
                 embodiment_tag=unwrapped.embodiment_tag,
                 batch_size=int(

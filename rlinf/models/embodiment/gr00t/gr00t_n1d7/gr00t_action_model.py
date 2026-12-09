@@ -652,8 +652,14 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
         num_steps = self.num_inference_timesteps
         if mode == "train":
-            if self.rl_config.get("joint_logprob"):
+            stochastic_step = str(self.rl_config.get("stochastic_denoise_step", "random"))
+            if self.rl_config.get("joint_logprob") or stochastic_step == "joint":
                 denoise_inds = torch.arange(num_steps, device=device)
+            elif stochastic_step == "last":
+                # Positive-variance 16x7 Gaussian final pre-decode transition on 100% of chunks.
+                denoise_inds = torch.full(
+                    (num_steps,), num_steps - 1, dtype=torch.long, device=device
+                )
             else:
                 rand_idx = random.randint(0, num_steps - 1)
                 denoise_inds = torch.full(
@@ -1052,14 +1058,28 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         value_t = value_t.mean(dim=-1, keepdim=False)
 
         env_action_dim = self.action_dim
-        log_probs = log_probs[..., :env_action_dim]
-        prev_logprobs = prev_logprobs[..., :env_action_dim]
+        log_probs = log_probs[..., :env_action_dim].float()
+        prev_logprobs = prev_logprobs[..., :env_action_dim].float()
+
+        logprob_mask = None
+        executed_mask = forward_inputs.get("executed_mask")
+        if torch.is_tensor(executed_mask):
+            exec_m = executed_mask.to(device=log_probs.device, dtype=torch.bool)
+            while exec_m.ndim < log_probs.ndim:
+                exec_m = exec_m.unsqueeze(-1)
+            exec_m = exec_m[:, : log_probs.shape[1], :].expand_as(log_probs)
+            log_probs = torch.where(exec_m, log_probs, torch.zeros_like(log_probs))
+            prev_logprobs = torch.where(
+                exec_m, prev_logprobs, torch.zeros_like(prev_logprobs)
+            )
+            logprob_mask = exec_m
 
         return {
-            "logprobs": log_probs.float(),
-            "prev_logprobs": prev_logprobs.float(),
+            "logprobs": log_probs,
+            "prev_logprobs": prev_logprobs,
             "values": value_t,
             "entropy": None,
+            "logprob_mask": logprob_mask,
         }
 
     @torch.no_grad()
@@ -1093,6 +1113,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         out_dir: str | Path,
         *,
         source_checkpoint_dir: str | Path | None = None,
+        state_dict: dict[str, torch.Tensor] | None = None,
     ) -> Path:
         """Export a clean Gr00tN1d7 deployment checkpoint reloadable natively by serve_groot.py.
 
@@ -1105,9 +1126,10 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         out_path.mkdir(parents=True, exist_ok=True)
         src_path = Path(source_checkpoint_dir or self.model_path).expanduser().resolve()
 
+        raw_sd = state_dict if state_dict is not None else self.state_dict()
         clean_state = {
             k: v.detach().cpu()
-            for k, v in self.state_dict().items()
+            for k, v in raw_sd.items()
             if not k.startswith("action_head.value_head.")
             and not k.startswith("action_head.reinflow_explore_noise_net.")
         }
@@ -1178,10 +1200,12 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         """Convert raw env observations into batched GR00T processor inputs."""
         env_obs = dict(env_obs)
-        # Here we have a source causing tiny inference-training inconsistency,
-        # force convert the state to bf16 then back to float32 to reproduce the info loss in training.
-        env_obs["states"] = env_obs["states"].to(torch.bfloat16)
-        env_obs["states"] = env_obs["states"].cpu().float()
+        if self.obs_converter_type == "r2s2r_oven":
+            # Preserve exact FP32 raw states prior to normalization to match serve_groot.py.
+            env_obs["states"] = env_obs["states"].cpu().float()
+        else:
+            env_obs["states"] = env_obs["states"].to(torch.bfloat16)
+            env_obs["states"] = env_obs["states"].cpu().float()
 
         observations = self.obs_convert_fn(env_obs)
         obs_copy = observations.copy()

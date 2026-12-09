@@ -131,6 +131,7 @@ class R2S2ROvenEnv(gym.Env):
         self._lane_returns = torch.zeros(self._num_envs, dtype=torch.float32)
         self._lane_success_once = torch.zeros(self._num_envs, dtype=torch.bool)
         self._lane_crossed_boundary = [False] * self._num_envs
+        self._lane_cross_boundary_success = torch.zeros(self._num_envs, dtype=torch.bool)
         self.total_completed_episodes = 0
         self.total_success_episodes = 0
         self.cross_boundary_successes = 0
@@ -194,7 +195,8 @@ class R2S2ROvenEnv(gym.Env):
         env_i = self.envs[lane_idx]
         draw_k = self._lane_draw_counter[lane_idx]
         self._lane_draw_counter[lane_idx] = draw_k + 1
-        draw_global = self.seed * 100003 + lane_idx * 997 + draw_k
+        # Deterministic uint32 seed valid for NumPy RandomState in ManiSkill reset().
+        draw_global = int((self.seed * 100003 + lane_idx * 997 + draw_k) & 0x7FFFFFFF)
 
         if self.sampler is not None:
             from r2s2r.learn.f4r.failure_dr import (
@@ -221,6 +223,7 @@ class R2S2ROvenEnv(gym.Env):
         self._lane_returns[lane_idx] = 0.0
         self._lane_success_once[lane_idx] = False
         self._lane_crossed_boundary[lane_idx] = False
+        self._lane_cross_boundary_success[lane_idx] = False
 
     def _observe_lane(self, lane_idx: int, *, render_images: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         from r2s2r.record.observation import eef_states
@@ -284,9 +287,7 @@ class R2S2ROvenEnv(gym.Env):
                 "success_once": self._lane_success_once.clone(),
                 "return": self._lane_returns.clone(),
                 "episode_len": self._lane_elapsed.clone(),
-                "cross_boundary_successes": torch.tensor(
-                    [self.cross_boundary_successes] * self._num_envs, dtype=torch.int64
-                ),
+                "cross_boundary_success": self._lane_cross_boundary_success.clone(),
             },
         }
         return obs, infos
@@ -335,6 +336,7 @@ class R2S2ROvenEnv(gym.Env):
         chunk_rewards = torch.zeros((self._num_envs, chunk_size), dtype=torch.float32)
         raw_terms = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
         raw_truncs = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
+        executed_mask = torch.zeros((self._num_envs, chunk_size), dtype=torch.bool)
         lane_done = [False] * self._num_envs
         obs_list: list[dict[str, Any]] = []
         infos_list: list[dict[str, Any]] = []
@@ -342,8 +344,9 @@ class R2S2ROvenEnv(gym.Env):
         for k in range(chunk_size):
             for i in range(self._num_envs):
                 if lane_done[i]:
-                    # Mask post-terminal chunk slots: no physics step, zero reward.
+                    # Mask post-terminal chunk slots: no physics step, zero reward, executed_mask=False.
                     continue
+                executed_mask[i, k] = True
                 rew, term, trunc = self._step_lane_once(i, actions_np[i, k])
                 chunk_rewards[i, k] = rew
                 if term and not self.ignore_terminations:
@@ -362,10 +365,7 @@ class R2S2ROvenEnv(gym.Env):
                     "success_once": self._lane_success_once.clone(),
                     "return": self._lane_returns.clone(),
                     "episode_len": self._lane_elapsed.clone(),
-                    "cross_boundary_successes": torch.tensor(
-                        [self.cross_boundary_successes] * self._num_envs,
-                        dtype=torch.int64,
-                    ),
+                    "cross_boundary_success": self._lane_cross_boundary_success.clone(),
                 },
             }
             obs_list.append(obs_k)
@@ -382,6 +382,9 @@ class R2S2ROvenEnv(gym.Env):
                     self.total_success_episodes += 1
                     if self._lane_crossed_boundary[i]:
                         self.cross_boundary_successes += 1
+                        self._lane_cross_boundary_success[i] = True
+        infos_list[-1]["executed_mask"] = executed_mask
+        infos_list[-1]["episode"]["cross_boundary_success"] = self._lane_cross_boundary_success.clone()
 
         if bool(past_dones.any().item()) and self.auto_reset:
             final_obs = {
@@ -390,14 +393,12 @@ class R2S2ROvenEnv(gym.Env):
             }
             final_info = {
                 "success": self._lane_success_once.clone(),
+                "executed_mask": executed_mask.clone(),
                 "episode": {
                     "success_once": self._lane_success_once.clone(),
                     "return": self._lane_returns.clone(),
                     "episode_len": self._lane_elapsed.clone(),
-                    "cross_boundary_successes": torch.tensor(
-                        [self.cross_boundary_successes] * self._num_envs,
-                        dtype=torch.int64,
-                    ),
+                    "cross_boundary_success": self._lane_cross_boundary_success.clone(),
                 },
             }
             done_indices = [i for i in range(self._num_envs) if bool(past_dones[i].item())]

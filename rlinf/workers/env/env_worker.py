@@ -496,7 +496,7 @@ class EnvWorker(Worker):
                 rlt_switch_flags=rlt_switch_flags,
                 executed_mask=infos["executed_mask"]
                 if SupportedEnvType(self.cfg.env.train.env_type)
-                is SupportedEnvType.SIMPLE
+                in (SupportedEnvType.SIMPLE, SupportedEnvType.R2S2R_OVEN)
                 else None,
             ),
         )

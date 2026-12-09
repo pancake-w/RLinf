@@ -21,6 +21,8 @@ frozen CT-20k ``statistics.json``), and collates batches directly for
 """
 from __future__ import annotations
 
+import copy
+from collections import OrderedDict
 import json
 from pathlib import Path
 from typing import Any
@@ -52,10 +54,16 @@ class LeRobotGr00tAuxSftDataset(Dataset):
         task_prompt: str = DEFAULT_OVEN_PROMPT,
     ):
         self.root = Path(dataset_dir).expanduser().resolve()
+        # Use an isolated training-mode processor so CT-20k state_dropout_prob and image
+        # augmentations apply during Aux-SFT without mutating rollout's eval processor.
         self.processor = processor
+        if hasattr(self.processor, "train"):
+            self.processor.train()
         self.embodiment_tag = embodiment_tag
         self.action_horizon = int(action_horizon)
         self.task_prompt = str(task_prompt)
+        self._cap_cache: OrderedDict[str, cv2.VideoCapture] = OrderedDict()
+        self._max_open_caps = 8
 
         ep_file = self.root / "meta" / "episodes.jsonl"
         if not ep_file.is_file():
@@ -96,17 +104,24 @@ class LeRobotGr00tAuxSftDataset(Dataset):
     def __len__(self) -> int:
         return len(self.index)
 
-    @staticmethod
-    def _read_rgb_frame(video_path: Path, frame_idx: int) -> np.ndarray:
-        cap = cv2.VideoCapture(str(video_path))
-        try:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                raise RuntimeError(f"Failed to decode frame {frame_idx} from {video_path}")
-            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        finally:
-            cap.release()
+    def _read_rgb_frame(self, video_path: Path, frame_idx: int) -> np.ndarray:
+        key = str(video_path)
+        cap = self._cap_cache.get(key)
+        if cap is None or not cap.isOpened():
+            if len(self._cap_cache) >= self._max_open_caps:
+                _, old = self._cap_cache.popitem(last=False)
+                old.release()
+            cap = cv2.VideoCapture(key)
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video {video_path}")
+            self._cap_cache[key] = cap
+        else:
+            self._cap_cache.move_to_end(key)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            raise RuntimeError(f"Failed to decode frame {frame_idx} from {video_path}")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         ep_slot, t = self.index[idx]
@@ -136,6 +151,8 @@ def create_gr00t_aux_sft_dataloader(
     processor: Any,
     embodiment_tag: EmbodimentTag,
     batch_size: int,
+    model_path: str | Path | None = None,
+    backbone_model_path: str | Path | None = None,
     action_horizon: int = 16,
     task_prompt: str = DEFAULT_OVEN_PROMPT,
     rank: int = 0,
@@ -143,10 +160,31 @@ def create_gr00t_aux_sft_dataloader(
     seed: int = 42,
     num_workers: int = 2,
 ) -> tuple[DataLoader, DistributedSampler]:
-    """Create a rank-sharded Aux-SFT DataLoader with ``set_epoch`` support."""
+    """Create a rank-sharded Aux-SFT DataLoader with an isolated training-mode processor."""
+    sft_processor = None
+    if model_path is not None:
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.gr00t_action_model import (
+            GR00T_N1_7_ForRLActionPrediction,
+            _find_processor_dir,
+            redirect_qwen3_backbone_to_local,
+        )
+        from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+
+        pdir = _find_processor_dir(Path(model_path))
+        if pdir is not None:
+            cfg = Gr00tN1d7Config.from_pretrained(str(model_path), local_files_only=True)
+            with redirect_qwen3_backbone_to_local(str(cfg.model_name), str(backbone_model_path) if backbone_model_path else None):
+                sft_processor, _ = GR00T_N1_7_ForRLActionPrediction._load_processor_from_dir(
+                    pdir,
+                    backbone_model_path=str(backbone_model_path) if backbone_model_path else None,
+                )
+    if sft_processor is None:
+        sft_processor = copy.deepcopy(processor)
+    sft_processor.train()
+
     ds = LeRobotGr00tAuxSftDataset(
         dataset_dir,
-        processor=processor,
+        processor=sft_processor,
         embodiment_tag=embodiment_tag,
         action_horizon=action_horizon,
         task_prompt=task_prompt,
@@ -164,7 +202,7 @@ def create_gr00t_aux_sft_dataloader(
         batch_size=int(batch_size),
         sampler=sampler,
         num_workers=int(num_workers),
-        collate_fn=processor.collator,
+        collate_fn=sft_processor.collator,
         drop_last=True,
         pin_memory=True,
     )

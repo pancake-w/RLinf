@@ -151,8 +151,11 @@ actor:
       noise_method: "flow_sde"
       noise_level: 0.5
       joint_logprob: False
+      # Positive-variance 16x7 Gaussian final pre-decode transition on 100% of chunks.
+      stochastic_denoise_step: "last"
       detach_critic_input: True
       value_vlm_mode: "mean_token"
+      padding_value: 570
 
   optim:
     lr: 5.0e-6
@@ -173,6 +176,9 @@ actor:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}
       buffer_dtype: ${actor.model.precision}
+      # Keep cached FP32 chains & prev_logprobs in FP32 across FSDP boundary so PPO replay stays < 1e-3!
+      cast_forward_inputs: False
+      cast_root_forward_inputs: False
 
 reward:
   use_reward_model: False
