@@ -7,6 +7,7 @@ ignore_terminations: False
 max_episode_steps: 1200
 max_steps_per_rollout_epoch: 288
 samples_per_pixel: 16
+subproc_workers: 1
 render_every_substep: False
 headless_physics_only: False
 r2s2r_root: /home/weibingwen/Documents/r2s2r/.worktrees/f4r-oven-baseline

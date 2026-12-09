@@ -31,8 +31,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import multiprocessing as mp
 import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -81,6 +83,225 @@ def _pushd(target: Path):
         os.chdir(prev)
 
 
+def _to_plain_cfg(cfg: Any) -> dict[str, Any]:
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    try:
+        from omegaconf import OmegaConf
+
+        return dict(OmegaConf.to_container(cfg, resolve=True))
+    except Exception:
+        return {k: cfg[k] for k in cfg.keys()}
+
+
+def _obs_to_np(obs: dict[str, Any], *, drop_blank_images: bool = False) -> dict[str, Any]:
+    if drop_blank_images:
+        return {
+            "_blank": True,
+            "states": obs["states"].numpy(),
+            "task_descriptions": list(obs["task_descriptions"]),
+        }
+    return {
+        "main_images": obs["main_images"].numpy(),
+        "wrist_images": obs["wrist_images"].numpy(),
+        "states": obs["states"].numpy(),
+        "task_descriptions": list(obs["task_descriptions"]),
+    }
+
+
+def _obs_from_np(obs_np: dict[str, Any]) -> dict[str, Any]:
+    if obs_np.get("_blank", False):
+        states = torch.from_numpy(obs_np["states"])
+        n = int(states.shape[0])
+        blank = torch.zeros((n, 480, 640, 3), dtype=torch.uint8)
+        return {
+            "main_images": blank,
+            "wrist_images": blank.clone(),
+            "states": states,
+            "task_descriptions": list(obs_np["task_descriptions"]),
+        }
+    return {
+        "main_images": torch.from_numpy(obs_np["main_images"]),
+        "wrist_images": torch.from_numpy(obs_np["wrist_images"]),
+        "states": torch.from_numpy(obs_np["states"]),
+        "task_descriptions": list(obs_np["task_descriptions"]),
+    }
+
+
+def _info_to_np(info: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "success": info["success"].numpy(),
+        "episode": {k: v.numpy() for k, v in info["episode"].items()},
+    }
+    if "executed_mask" in info:
+        out["executed_mask"] = info["executed_mask"].numpy()
+    if "final_observation" in info:
+        out["final_observation"] = _obs_to_np(info["final_observation"], drop_blank_images=False)
+    if "final_info" in info:
+        out["final_info"] = _info_to_np(info["final_info"])
+    for flag in ("_final_observation", "_final_info", "_elapsed_steps"):
+        if flag in info:
+            out[flag] = info[flag].numpy()
+    return out
+
+
+def _oven_subproc_worker(
+    conn,
+    cfg_dict: dict[str, Any],
+    num_envs: int,
+    seed_offset: int,
+    total_num_processes: int,
+    record_metrics: bool,
+    lane_idx_offset: int,
+) -> None:
+    env = None
+    try:
+        cfg_child = dict(cfg_dict)
+        cfg_child["subproc_workers"] = 1
+        env = R2S2ROvenEnv(
+            cfg_child,
+            num_envs=num_envs,
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=None,
+            record_metrics=record_metrics,
+            _lane_idx_offset=lane_idx_offset,
+        )
+        conn.send(("ready", None))
+        while True:
+            cmd, payload = conn.recv()
+            if cmd == "reset":
+                seed, options = payload
+                obs, info = env.reset(seed=seed, options=options)
+                conn.send(
+                    (
+                        "ok",
+                        (
+                            _obs_to_np(obs),
+                            _info_to_np(info),
+                            env._lane_elapsed.numpy().copy(),
+                        ),
+                    )
+                )
+            elif cmd == "chunk_step":
+                actions_np = payload
+                obs_list, rew, terms, truncs, infos_list = env.chunk_step(actions_np)
+                compact_obs = [
+                    _obs_to_np(o, drop_blank_images=(not env.render_every_substep and idx < len(obs_list) - 1))
+                    for idx, o in enumerate(obs_list)
+                ]
+                compact_infos = [_info_to_np(inf) for inf in infos_list]
+                stats = (
+                    env.total_completed_episodes,
+                    env.total_success_episodes,
+                    env.cross_boundary_successes,
+                    env.total_physics_steps,
+                    env._lane_elapsed.numpy().copy(),
+                )
+                conn.send(
+                    (
+                        "ok",
+                        (
+                            compact_obs,
+                            rew.numpy(),
+                            terms.numpy(),
+                            truncs.numpy(),
+                            compact_infos,
+                            stats,
+                        ),
+                    )
+                )
+            elif cmd == "update_reset_state_ids":
+                env.update_reset_state_ids()
+                conn.send(("ok", None))
+            elif cmd == "close":
+                env.close()
+                conn.send(("ok", None))
+                break
+            else:
+                raise ValueError(f"Unknown subproc command: {cmd!r}")
+    except BaseException:
+        try:
+            conn.send(("err", traceback.format_exc()))
+        except Exception:
+            pass
+    finally:
+        if env is not None:
+            try:
+                env.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _concat_obs_np(obs_parts: list[dict[str, Any]]) -> dict[str, Any]:
+    if all(p.get("_blank", False) for p in obs_parts):
+        states = torch.from_numpy(np.concatenate([p["states"] for p in obs_parts], axis=0))
+        n = int(states.shape[0])
+        blank = torch.zeros((n, 480, 640, 3), dtype=torch.uint8)
+        descs: list[str] = []
+        for p in obs_parts:
+            descs.extend(p["task_descriptions"])
+        return {
+            "main_images": blank,
+            "wrist_images": blank.clone(),
+            "states": states,
+            "task_descriptions": descs,
+        }
+    parts_full = [_obs_from_np(p) for p in obs_parts]
+    descs = []
+    for p in parts_full:
+        descs.extend(p["task_descriptions"])
+    return {
+        "main_images": torch.cat([p["main_images"] for p in parts_full], dim=0),
+        "wrist_images": torch.cat([p["wrist_images"] for p in parts_full], dim=0),
+        "states": torch.cat([p["states"] for p in parts_full], dim=0),
+        "task_descriptions": descs,
+    }
+
+
+def _concat_info_np(
+    info_parts: list[dict[str, Any]],
+    *,
+    obs_parts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "success": torch.from_numpy(np.concatenate([p["success"] for p in info_parts], axis=0)),
+        "episode": {
+            k: torch.from_numpy(np.concatenate([p["episode"][k] for p in info_parts], axis=0))
+            for k in info_parts[0]["episode"].keys()
+        },
+    }
+    if all("executed_mask" in p for p in info_parts):
+        out["executed_mask"] = torch.from_numpy(
+            np.concatenate([p["executed_mask"] for p in info_parts], axis=0)
+        )
+    if any("final_observation" in p for p in info_parts):
+        assert obs_parts is not None
+        fobs_parts = [
+            p["final_observation"] if "final_observation" in p else obs_parts[idx]
+            for idx, p in enumerate(info_parts)
+        ]
+        finfo_parts = [
+            p["final_info"] if "final_info" in p else p
+            for p in info_parts
+        ]
+        out["final_observation"] = _concat_obs_np(fobs_parts)
+        out["final_info"] = _concat_info_np(finfo_parts)
+        for flag in ("_final_observation", "_final_info", "_elapsed_steps"):
+            flag_parts = [
+                p[flag]
+                if flag in p
+                else np.zeros((p["success"].shape[0],), dtype=bool)
+                for p in info_parts
+            ]
+            out[flag] = torch.from_numpy(np.concatenate(flag_parts, axis=0))
+    return out
+
+
 class R2S2ROvenEnv(gym.Env):
     """Vectorized calibrated ManiSkill Oven wrapper for RLinf Stage II PPO."""
 
@@ -92,9 +313,11 @@ class R2S2ROvenEnv(gym.Env):
         total_num_processes: int,
         worker_info,
         record_metrics: bool = True,
+        _lane_idx_offset: int = 0,
     ):
         self.cfg = cfg
         self._num_envs = int(num_envs)
+        self._lane_idx_offset = int(_lane_idx_offset)
         self.seed = int(cfg.get("seed", 0)) + int(seed_offset)
         self.total_num_processes = int(total_num_processes)
         self.worker_info = worker_info
@@ -108,6 +331,59 @@ class R2S2ROvenEnv(gym.Env):
         self.task_prompt = str(cfg.get("task_prompt", DEFAULT_OVEN_PROMPT))
         self.video_cfg = cfg.get("video_cfg", {"save_video": False})
         self._is_start = True
+
+        self._device = torch.device("cpu")
+        self._lane_elapsed = torch.zeros(self._num_envs, dtype=torch.int64)
+        self.total_completed_episodes = 0
+        self.total_success_episodes = 0
+        self.cross_boundary_successes = 0
+        self.total_physics_steps = 0
+
+        self.subproc_workers = max(1, min(int(cfg.get("subproc_workers", 1)), self._num_envs))
+        self._worker_procs: list[Any] = []
+        self._worker_conns: list[Any] = []
+        self._worker_slices: list[tuple[int, int]] = []
+        self.envs: list[Any] = []
+        self.nominal_cams: list[dict[str, Any] | None] = []
+        self.active_visual_augs: list[dict[str, Any]] = []
+
+        if self.subproc_workers > 1:
+            cfg_plain = _to_plain_cfg(cfg)
+            ctx = mp.get_context("spawn")
+            base_n = self._num_envs // self.subproc_workers
+            rem = self._num_envs % self.subproc_workers
+            cursor = 0
+            for w_idx in range(self.subproc_workers):
+                cnt = base_n + (1 if w_idx < rem else 0)
+                start = cursor
+                cursor += cnt
+                parent_conn, child_conn = ctx.Pipe(duplex=True)
+                proc = ctx.Process(
+                    target=_oven_subproc_worker,
+                    args=(
+                        child_conn,
+                        cfg_plain,
+                        cnt,
+                        int(seed_offset),
+                        int(total_num_processes),
+                        bool(record_metrics),
+                        int(self._lane_idx_offset + start),
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                child_conn.close()
+                self._worker_procs.append(proc)
+                self._worker_conns.append(parent_conn)
+                self._worker_slices.append((start, start + cnt))
+            for w_idx, conn in enumerate(self._worker_conns):
+                status, payload = conn.recv()
+                if status != "ready":
+                    self.close()
+                    raise RuntimeError(
+                        f"R2S2ROvenEnv subproc worker {w_idx} failed to initialize:\n{payload}"
+                    )
+            return
 
         self.r2s2r_root = _ensure_r2s2r_on_path(cfg.get("r2s2r_root", None))
         recipe_rel = cfg.get("recipe_path", "configs/learn/oven_full_oneshot32_cal.json")
@@ -123,9 +399,6 @@ class R2S2ROvenEnv(gym.Env):
 
             self.sampler = FailureDRSampler.from_file(Path(manifest_path))
 
-        self.envs: list[Any] = []
-        self.nominal_cams: list[dict[str, Any] | None] = []
-        self.active_visual_augs: list[dict[str, Any]] = []
         for _ in range(self._num_envs):
             env_i = self._create_single_env()
             self.envs.append(env_i)
@@ -137,17 +410,11 @@ class R2S2ROvenEnv(gym.Env):
                 self.nominal_cams.append(None)
             self.active_visual_augs.append({"mode": "nominal"})
 
-        self._device = torch.device("cpu")
         self._lane_draw_counter = [0] * self._num_envs
-        self._lane_elapsed = torch.zeros(self._num_envs, dtype=torch.int64)
         self._lane_returns = torch.zeros(self._num_envs, dtype=torch.float32)
         self._lane_success_once = torch.zeros(self._num_envs, dtype=torch.bool)
         self._lane_crossed_boundary = [False] * self._num_envs
         self._lane_cross_boundary_success = torch.zeros(self._num_envs, dtype=torch.bool)
-        self.total_completed_episodes = 0
-        self.total_success_episodes = 0
-        self.cross_boundary_successes = 0
-        self.total_physics_steps = 0
 
     def _create_single_env(self):
         with _pushd(self.r2s2r_root):
@@ -200,6 +467,16 @@ class R2S2ROvenEnv(gym.Env):
         boundary without resetting them, so ~400-tick Oven episodes complete across
         288-tick update boundaries cleanly.
         """
+        if self._worker_conns:
+            for conn in self._worker_conns:
+                conn.send(("update_reset_state_ids", None))
+            for w_idx, conn in enumerate(self._worker_conns):
+                status, payload = conn.recv()
+                if status != "ok":
+                    raise RuntimeError(
+                        f"R2S2ROvenEnv subproc worker {w_idx} error in update_reset_state_ids:\n{payload}"
+                    )
+            return
         for i in range(self._num_envs):
             if int(self._lane_elapsed[i].item()) > 0:
                 self._lane_crossed_boundary[i] = True
@@ -208,8 +485,9 @@ class R2S2ROvenEnv(gym.Env):
         env_i = self.envs[lane_idx]
         draw_k = self._lane_draw_counter[lane_idx]
         self._lane_draw_counter[lane_idx] = draw_k + 1
+        lane_global = self._lane_idx_offset + lane_idx
         # Deterministic uint32 seed valid for NumPy RandomState in ManiSkill reset().
-        draw_global = int((self.seed * 100003 + lane_idx * 997 + draw_k) & 0x7FFFFFFF)
+        draw_global = int((self.seed * 100003 + lane_global * 997 + draw_k) & 0x7FFFFFFF)
 
         if self.sampler is not None:
             from r2s2r.learn.f4r.failure_dr import (
@@ -218,7 +496,7 @@ class R2S2ROvenEnv(gym.Env):
             )
 
             slot, scene_seed = self.sampler.select_slot_and_seed(
-                draw_k, seed_base=int(self.seed + lane_idx * 10007)
+                draw_k, seed_base=int(self.seed + lane_global * 10007)
             )
             if explicit_seed is not None:
                 scene_seed = int(explicit_seed)
@@ -279,6 +557,51 @@ class R2S2ROvenEnv(gym.Env):
         seed: Optional[Union[int, list[int]]] = None,
         options: Optional[dict] = None,
     ):
+        if self._worker_conns:
+            env_idx_set = None
+            idx_to_seed: dict[int, int] = {}
+            if isinstance(options, dict) and "env_idx" in options:
+                idx_raw = options["env_idx"]
+                idx_list = [int(i) for i in (idx_raw.tolist() if isinstance(idx_raw, torch.Tensor) else list(idx_raw))]
+                env_idx_set = set(idx_list)
+                if isinstance(seed, list):
+                    for k, gi in enumerate(idx_list):
+                        if k < len(seed):
+                            idx_to_seed[gi] = int(seed[k])
+            for w_idx, ((start, end), conn) in enumerate(zip(self._worker_slices, self._worker_conns)):
+                if env_idx_set is not None:
+                    local_lanes = [gi - start for gi in range(start, end) if gi in env_idx_set]
+                    if isinstance(seed, list):
+                        w_seed = [idx_to_seed[start + li] for li in local_lanes if (start + li) in idx_to_seed]
+                    elif isinstance(seed, int):
+                        w_seed = int(seed) + start
+                    else:
+                        w_seed = None
+                    w_opts = {"env_idx": local_lanes}
+                else:
+                    if isinstance(seed, list):
+                        w_seed = [int(s) for s in seed[start:end]]
+                    elif isinstance(seed, int):
+                        w_seed = int(seed) + start
+                    else:
+                        w_seed = None
+                    w_opts = None
+                conn.send(("reset", (w_seed, w_opts)))
+
+            obs_parts, info_parts, elapsed_parts = [], [], []
+            for w_idx, conn in enumerate(self._worker_conns):
+                status, payload = conn.recv()
+                if status != "ok":
+                    raise RuntimeError(
+                        f"R2S2ROvenEnv subproc worker {w_idx} error in reset:\n{payload}"
+                    )
+                o_np, i_np, el_np = payload
+                obs_parts.append(o_np)
+                info_parts.append(i_np)
+                elapsed_parts.append(el_np)
+            self._lane_elapsed = torch.from_numpy(np.concatenate(elapsed_parts, axis=0))
+            return _concat_obs_np(obs_parts), _concat_info_np(info_parts)
+
         env_idx = None
         if isinstance(options, dict) and "env_idx" in options:
             idx_raw = options["env_idx"]
@@ -348,6 +671,42 @@ class R2S2ROvenEnv(gym.Env):
             raise ValueError(
                 f"Expected chunk_actions shape [{self._num_envs}, K, 7], got {actions_np.shape}"
             )
+        if self._worker_conns:
+            for (start, end), conn in zip(self._worker_slices, self._worker_conns):
+                conn.send(("chunk_step", np.ascontiguousarray(actions_np[start:end])))
+            w_results = []
+            for w_idx, conn in enumerate(self._worker_conns):
+                status, payload = conn.recv()
+                if status != "ok":
+                    raise RuntimeError(
+                        f"R2S2ROvenEnv subproc worker {w_idx} error in chunk_step:\n{payload}"
+                    )
+                w_results.append(payload)
+
+            chunk_size = int(actions_np.shape[1])
+            obs_list = [
+                _concat_obs_np([res[0][k] for res in w_results])
+                for k in range(chunk_size)
+            ]
+            chunk_rewards = torch.from_numpy(np.concatenate([res[1] for res in w_results], axis=0))
+            chunk_terminations = torch.from_numpy(np.concatenate([res[2] for res in w_results], axis=0))
+            chunk_truncations = torch.from_numpy(np.concatenate([res[3] for res in w_results], axis=0))
+            infos_list = [
+                _concat_info_np(
+                    [res[4][k] for res in w_results],
+                    obs_parts=[res[0][k] for res in w_results] if k == chunk_size - 1 else None,
+                )
+                for k in range(chunk_size)
+            ]
+            self.total_completed_episodes = sum(int(res[5][0]) for res in w_results)
+            self.total_success_episodes = sum(int(res[5][1]) for res in w_results)
+            self.cross_boundary_successes = sum(int(res[5][2]) for res in w_results)
+            self.total_physics_steps = sum(int(res[5][3]) for res in w_results)
+            self._lane_elapsed = torch.from_numpy(
+                np.concatenate([res[5][4] for res in w_results], axis=0)
+            )
+            return obs_list, chunk_rewards, chunk_terminations, chunk_truncations, infos_list
+
         chunk_size = int(actions_np.shape[1])
 
         chunk_rewards = torch.zeros((self._num_envs, chunk_size), dtype=torch.float32)
@@ -452,6 +811,33 @@ class R2S2ROvenEnv(gym.Env):
         )
 
     def close(self) -> None:
+        if self._worker_conns:
+            for conn in self._worker_conns:
+                try:
+                    conn.send(("close", None))
+                except Exception:
+                    pass
+            for conn in self._worker_conns:
+                try:
+                    if conn.poll(5.0):
+                        conn.recv()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            for proc in self._worker_procs:
+                try:
+                    proc.join(timeout=5.0)
+                    if proc.is_alive():
+                        proc.terminate()
+                except Exception:
+                    pass
+            self._worker_conns.clear()
+            self._worker_procs.clear()
+            self._worker_slices.clear()
+            return
         for env_i in self.envs:
             try:
                 env_i.close()
