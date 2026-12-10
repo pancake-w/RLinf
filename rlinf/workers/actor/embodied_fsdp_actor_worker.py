@@ -704,9 +704,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             forward_type=ForwardType.SFT,
         )
         metrics_data["sft_loss"] = sft_loss.detach().item()
-        total_loss = loss + self.sft_loss_weight * sft_loss
-        loss = total_loss
-
         metrics_data["loss_ratio"] = (
             np.abs(metrics_data["sft_loss"]) / np.abs(metrics_data["ppo_loss"])
             if np.abs(metrics_data["ppo_loss"]) > 0
@@ -720,7 +717,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 f"ppo_loss={metrics_data['ppo_loss']:.6f}, "
                 f"sft_loss_weight={self.sft_loss_weight:.6f}"
             )
-        return loss
+        return self.sft_loss_weight * sft_loss
 
     @Worker.timer("run_training")
     def run_training(self) -> None:
@@ -891,116 +888,126 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.cfg.algorithm.entropy_bonus > 0
             or self.cfg.algorithm.get("log_entropy_metrics", False)
         )
-        with self.amp_context:
-            output_dict = self.model(
-                forward_inputs=forward_inputs,
-                compute_logprobs=True,
-                compute_entropy=compute_entropy,
-                compute_values=compute_values,
-                use_cache=False,
-                **kwargs,
-            )
-
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
-            prev_logprobs = output_dict["prev_logprobs"]
-
-        loss_kwargs = {
-            "loss_type": self.cfg.algorithm.loss_type,
-            "logprob_type": self.cfg.algorithm.logprob_type,
-            "reward_type": self.cfg.algorithm.reward_type,
-            "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
-            "logprobs": output_dict["logprobs"],
-            "values": output_dict.get("values", None),
-            "old_logprobs": prev_logprobs,
-            "advantages": advantages,
-            "returns": returns,
-            "prev_values": prev_values,
-            "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
-            "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
-            "value_clip": self.cfg.algorithm.get("value_clip", None),
-            "huber_delta": self.cfg.algorithm.get("huber_delta", None),
-            "loss_mask": loss_mask,
-            "loss_mask_sum": loss_mask_sum,
-            "max_episode_steps": self.cfg.env.train.max_episode_steps,
-            "task_type": self.cfg.runner.task_type,
-            "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
-            "logprob_mask": output_dict.get("logprob_mask", None),
-            "loss_agg_func": self.loss_agg_func,
-            "log_logprob_diagnostics": self.cfg.algorithm.get(
-                "log_logprob_diagnostics", False
-            ),
-        }
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
-            loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]
-            loss_kwargs["importance_sampling_clip"] = (
-                self.cfg.algorithm.importance_sampling_clip
-            )
-
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.PI0_FAST,
-            SupportedModel.LINGBOTVLAV2,
-        ]:
-            loss_kwargs["clip_ratio_c"] = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-            if self.cfg.algorithm.get("clip_log_ratio_min") is not None:
-                loss_kwargs["clip_log_ratio_min"] = (
-                    self.cfg.algorithm.clip_log_ratio_min
-                )
-            if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
-                loss_kwargs["clip_log_ratio_max"] = (
-                    self.cfg.algorithm.clip_log_ratio_max
+        with backward_ctx:
+            with self.amp_context:
+                output_dict = self.model(
+                    forward_inputs=forward_inputs,
+                    compute_logprobs=True,
+                    compute_entropy=compute_entropy,
+                    compute_values=compute_values,
+                    use_cache=False,
+                    **kwargs,
                 )
 
-        loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
-        if compute_entropy and not loss_kwargs["critic_warmup"]:
-            entropy = output_dict.get("entropy", None)
-            if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
-                entropy = entropy.detach()
-            if entropy is not None:
-                entropy_mask = loss_mask
-                logprob_mask = output_dict.get("logprob_mask", None)
-                if logprob_mask is not None:
-                    entropy_mask = logprob_mask.to(dtype=torch.bool)
-                    if loss_mask is not None:
-                        env_mask = loss_mask.to(
-                            device=entropy_mask.device, dtype=torch.bool
-                        )
-                        while env_mask.ndim > 1 and env_mask.shape[-1] == 1:
-                            env_mask = env_mask.squeeze(-1)
-                        while env_mask.ndim < entropy_mask.ndim:
-                            env_mask = env_mask.unsqueeze(-1)
-                        entropy_mask = entropy_mask & env_mask
-                entropy_loss = compute_entropy_loss(
-                    entropy,
-                    entropy_type=self.cfg.algorithm.entropy_type,
-                    loss_mask=entropy_mask,
-                    action_dim=self.cfg.actor.model.get("action_dim", 7),
-                    batch_size=output_dict["logprobs"].shape[0],
+            if SupportedModel(self.cfg.actor.model.model_type) in [
+                SupportedModel.GR00T,
+                SupportedModel.GR00T_N1D6,
+                SupportedModel.GR00T_N1D7,
+                SupportedModel.ABOT_M0,
+            ]:
+                prev_logprobs = output_dict["prev_logprobs"]
+
+            loss_kwargs = {
+                "loss_type": self.cfg.algorithm.loss_type,
+                "logprob_type": self.cfg.algorithm.logprob_type,
+                "reward_type": self.cfg.algorithm.reward_type,
+                "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
+                "logprobs": output_dict["logprobs"],
+                "values": output_dict.get("values", None),
+                "old_logprobs": prev_logprobs,
+                "advantages": advantages,
+                "returns": returns,
+                "prev_values": prev_values,
+                "clip_ratio_high": self.cfg.algorithm.clip_ratio_high,
+                "clip_ratio_low": self.cfg.algorithm.clip_ratio_low,
+                "value_clip": self.cfg.algorithm.get("value_clip", None),
+                "huber_delta": self.cfg.algorithm.get("huber_delta", None),
+                "loss_mask": loss_mask,
+                "loss_mask_sum": loss_mask_sum,
+                "max_episode_steps": self.cfg.env.train.max_episode_steps,
+                "task_type": self.cfg.runner.task_type,
+                "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
+                "logprob_mask": output_dict.get("logprob_mask", None),
+                "loss_agg_func": self.loss_agg_func,
+                "log_logprob_diagnostics": self.cfg.algorithm.get(
+                    "log_logprob_diagnostics", False
+                ),
+            }
+            if self.cfg.algorithm.get("importance_sampling_fix", False):
+                loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]
+                loss_kwargs["importance_sampling_clip"] = (
+                    self.cfg.algorithm.importance_sampling_clip
                 )
-                if self.cfg.algorithm.entropy_bonus > 0:
-                    loss -= self.cfg.algorithm.entropy_bonus * entropy_loss
-        metrics_data["actor/entropy_loss"] = entropy_loss.detach().item()
-        if compute_entropy:
-            metrics_data["actor/entropy"] = entropy_loss.detach().item()
-            metrics_data["actor/entropy_bonus_term"] = (
-                self.cfg.algorithm.entropy_bonus * entropy_loss.detach().item()
-            )
+
+            if SupportedModel(self.cfg.actor.model.model_type) in [
+                SupportedModel.GR00T_N1D6,
+                SupportedModel.GR00T_N1D7,
+                SupportedModel.PI0_FAST,
+                SupportedModel.LINGBOTVLAV2,
+            ]:
+                loss_kwargs["clip_ratio_c"] = self.cfg.algorithm.get("clip_ratio_c", 3.0)
+                if self.cfg.algorithm.get("clip_log_ratio_min") is not None:
+                    loss_kwargs["clip_log_ratio_min"] = (
+                        self.cfg.algorithm.clip_log_ratio_min
+                    )
+                if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
+                    loss_kwargs["clip_log_ratio_max"] = (
+                        self.cfg.algorithm.clip_log_ratio_max
+                    )
+
+            loss, metrics_data = policy_loss(**loss_kwargs)
+            entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+            if compute_entropy and not loss_kwargs["critic_warmup"]:
+                entropy = output_dict.get("entropy", None)
+                if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
+                    entropy = entropy.detach()
+                if entropy is not None:
+                    entropy_mask = loss_mask
+                    logprob_mask = output_dict.get("logprob_mask", None)
+                    if logprob_mask is not None:
+                        entropy_mask = logprob_mask.to(dtype=torch.bool)
+                        if loss_mask is not None:
+                            env_mask = loss_mask.to(
+                                device=entropy_mask.device, dtype=torch.bool
+                            )
+                            while env_mask.ndim > 1 and env_mask.shape[-1] == 1:
+                                env_mask = env_mask.squeeze(-1)
+                            while env_mask.ndim < entropy_mask.ndim:
+                                env_mask = env_mask.unsqueeze(-1)
+                            entropy_mask = entropy_mask & env_mask
+                    entropy_loss = compute_entropy_loss(
+                        entropy,
+                        entropy_type=self.cfg.algorithm.entropy_type,
+                        loss_mask=entropy_mask,
+                        action_dim=self.cfg.actor.model.get("action_dim", 7),
+                        batch_size=output_dict["logprobs"].shape[0],
+                    )
+                    if self.cfg.algorithm.entropy_bonus > 0:
+                        loss -= self.cfg.algorithm.entropy_bonus * entropy_loss
+            metrics_data["actor/entropy_loss"] = entropy_loss.detach().item()
+            if compute_entropy:
+                metrics_data["actor/entropy"] = entropy_loss.detach().item()
+                metrics_data["actor/entropy_bonus_term"] = (
+                    self.cfg.algorithm.entropy_bonus * entropy_loss.detach().item()
+                )
+
+            ppo_scaled = loss / self.gradient_accumulation
+            self.grad_scaler.scale(ppo_scaled).backward()
+            total_loss_val = ppo_scaled.detach().item()
 
         if self.enable_sft_co_train:
-            loss = self._train_sft_epoch(metrics_data, loss)
+            # Run SFT forward+backward in its own paired FSDP cycle so FULL_SHARD
+            # with gradient_checkpointing never has two stacked forward graphs live
+            # across the same FSDP modules before backward.
+            sft_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
+            with sft_ctx:
+                with self.amp_context:
+                    weighted_sft_loss = self._train_sft_epoch(metrics_data, loss.detach())
+                sft_scaled = weighted_sft_loss / self.gradient_accumulation
+                self.grad_scaler.scale(sft_scaled).backward()
+                total_loss_val += sft_scaled.detach().item()
 
-        loss /= self.gradient_accumulation
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
-
-        metrics_data["actor/total_loss"] = loss.detach().item()
+        metrics_data["actor/total_loss"] = total_loss_val
         append_to_dict(metrics, metrics_data)
 
     def set_global_step(self, global_step: int) -> None:
