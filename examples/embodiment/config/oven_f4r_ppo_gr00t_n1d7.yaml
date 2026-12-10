@@ -114,7 +114,8 @@ rollout:
   model:
     model_path: ${actor.model.model_path}
     backbone_model_path: ${actor.model.backbone_model_path}
-    precision: ${actor.model.precision}
+    # Rollout runs BF16 compute matching FSDP mixed_precision.param_dtype=bf16.
+    precision: "bf16"
 
 actor:
   group_name: "ActorGroup"
@@ -134,14 +135,17 @@ actor:
 
   model:
     model_type: "gr00t_n1d7"
+    # Native FP32 master weights + FP32 AdamW moments; FSDP casts to BF16 during forward/reduce.
+    precision: "fp32"
     model_path: /path/to/CT-20k-checkpoint
     backbone_model_path: /home/weibingwen/Documents/r2s2r/outputs/models/Cosmos-Reason2-2B
     obs_converter_type: "r2s2r_oven"
     embodiment_tag: "libero_sim"
     is_lora: false
-    # F4R Table S13 full-policy + value head PPO (overrides CT-20k frozen-VLM SFT flags)
-    tune_llm: true
-    tune_visual: true
+    # GR00T frozen-backbone PPO (matching CT-20k SFT and RLinf official GR00T-N1.7 LIBERO PPO):
+    # tunes projector + 1.29B DiT action head + critic, keeping 24-block ViT + 16-layer LLM frozen.
+    tune_llm: false
+    tune_visual: false
     tune_projector: true
     tune_diffusion_model: true
     add_value_head: True
@@ -170,6 +174,7 @@ actor:
     weight_decay: 0.01
     clip_grad: 1.0
     critic_warmup_steps: 0
+    use_fp32_master_params: False
 
   fsdp_config:
     strategy: "fsdp"
@@ -177,10 +182,13 @@ actor:
     gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
     use_orig_params: True
+    amp_autocast:
+      enabled: False
     mixed_precision:
-      param_dtype: ${actor.model.precision}
-      reduce_dtype: ${actor.model.precision}
-      buffer_dtype: ${actor.model.precision}
+      param_dtype: "bf16"
+      reduce_dtype: "bf16"
+      buffer_dtype: "bf16"
+      keep_low_precision_grads: False
       # Keep cached FP32 chains & prev_logprobs in FP32 across FSDP boundary so PPO replay stays < 1e-3!
       cast_forward_inputs: False
       cast_root_forward_inputs: False

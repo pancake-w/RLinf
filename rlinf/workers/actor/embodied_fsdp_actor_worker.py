@@ -138,6 +138,45 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        if self._rank == 0 and getattr(self, "optimizer", None) is not None:
+            opt_ids = {
+                id(p)
+                for g in self.optimizer.param_groups
+                for p in g["params"]
+            }
+            opt_dtypes = sorted(
+                {str(p.dtype) for g in self.optimizer.param_groups for p in g["params"]}
+            )
+            n_vis = n_llm = n_ah = n_vh = 0
+            fp32_sample = None
+            for pname, p in self.model.named_parameters():
+                if id(p) in opt_ids:
+                    if "visual" in pname:
+                        n_vis += 1
+                    elif "language_model" in pname:
+                        n_llm += 1
+                    elif "value_head" in pname:
+                        n_vh += 1
+                    else:
+                        n_ah += 1
+                if (
+                    fp32_sample is None
+                    and "vlln.weight" in pname
+                    and p.numel() > 0
+                ):
+                    p_cpu = p.detach().float().cpu()
+                    lowbit = float((p_cpu - p_cpu.to(torch.bfloat16).float()).abs().max().item())
+                    fp32_sample = (pname, str(p.dtype), lowbit, [round(float(x), 8) for x in p_cpu.flatten()[:4]])
+            self.logger.info(
+                "[FSDP_AUDIT_PRE] opt_param_dtypes=%s n_opt_tensors(total=%d, visual=%d, llm=%d, action_head=%d, value_head=%d) sample=%s",
+                opt_dtypes,
+                len(opt_ids),
+                n_vis,
+                n_llm,
+                n_ah,
+                n_vh,
+                fp32_sample,
+            )
         if self._deferred_sft_loader:
             self._build_sft_data_loader()
             self._deferred_sft_loader = False
@@ -816,6 +855,31 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         Path(str(export_opt_dir))
                         / f"opt_step_{self._pilot_opt_step:02d}"
                         / "deploy_gr00t"
+                    )
+                    exp_avg_dtypes = sorted(
+                        {
+                            str(st["exp_avg"].dtype)
+                            for st in self.optimizer.state.values()
+                            if "exp_avg" in st
+                        }
+                    )
+                    exp_avg_sq_dtypes = sorted(
+                        {
+                            str(st["exp_avg_sq"].dtype)
+                            for st in self.optimizer.state.values()
+                            if "exp_avg_sq" in st
+                        }
+                    )
+                    peak_alloc = torch.cuda.max_memory_allocated() / (1024**3)
+                    peak_res = torch.cuda.max_memory_reserved() / (1024**3)
+                    self.logger.info(
+                        "[FSDP_AUDIT_POST] rank=%d opt_step=%d exp_avg_dtypes=%s exp_avg_sq_dtypes=%s peak_alloc_gib=%.2f peak_reserved_gib=%.2f",
+                        self._rank,
+                        self._pilot_opt_step,
+                        exp_avg_dtypes,
+                        exp_avg_sq_dtypes,
+                        peak_alloc,
+                        peak_res,
                     )
                 data = {
                     "actor/grad_norm": grad_norm,

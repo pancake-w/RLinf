@@ -1148,3 +1148,135 @@ class MultiStepRolloutWorker(Worker):
         self.global_step = global_step
         if hasattr(self.hf_model, "set_global_step"):
             self.hf_model.set_global_step(global_step)
+
+    @torch.no_grad()
+    def score_cached_panel(
+        self,
+        panel_pt: str,
+        out_pt: str,
+        n_obs: int = 8,
+        micro_batch: int = 2,
+    ) -> None:
+        """Score cached held-out panel observations on rank 0 after live actor->rollout sync."""
+        if self._rank != 0:
+            return
+        from pathlib import Path
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.gr00t_action_model import (
+            _canonicalize_gr00t_text_forward_inputs,
+        )
+
+        if self.enable_offload:
+            self.reload_model()
+        try:
+            model = self.hf_model
+            model.eval()
+            panel = torch.load(panel_pt, map_location="cpu", weights_only=False)
+            n = min(int(n_obs), int(panel["z0"].shape[0]))
+            action_chunk = int(model.action_head.action_chunk)
+            action_dim = int(model.action_dim)
+            last_idx = int(model.action_head.num_inference_timesteps) - 1
+            means_list, stds_list, logp_list = [], [], []
+            for start in range(0, n, micro_batch):
+                end = min(n, start + micro_batch)
+                obs_mb = {
+                    "main_images": panel["main_images"][start:end],
+                    "wrist_images": panel["wrist_images"][start:end],
+                    "states": panel["states"][start:end],
+                    "task_descriptions": panel["task_descriptions"][start:end],
+                }
+                _, obs_copy, _ = model._prepare_rollout_observation(obs_mb)
+                norm_in = model.apply_transforms(obs_copy)
+                norm_in = model._cast_float_tensors_to_compute_dtype(
+                    norm_in, model.compute_dtype
+                )
+                norm_in = _canonicalize_gr00t_text_forward_inputs(
+                    norm_in, getattr(model, "padding_value", 0)
+                )
+                for k, v in list(norm_in.items()):
+                    if torch.is_tensor(v):
+                        norm_in[k] = v.to(self.device)
+                backbone_in, action_in = model.prepare_input(norm_in)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    backbone_out = model.backbone(backbone_in)
+                    if hasattr(backbone_out, "backbone_features"):
+                        backbone_out = model.action_head._process_backbone_output(
+                            backbone_out
+                        )
+                    vl_embs = (
+                        backbone_out.backbone_features
+                        if hasattr(backbone_out, "backbone_features")
+                        else backbone_out
+                    )
+                    emb_id = (
+                        action_in.embodiment_id
+                        if hasattr(action_in, "embodiment_id")
+                        else 0
+                    )
+                    state_feat = model.action_head._encode_state_features(
+                        action_in, emb_id
+                    )
+                    bsize = vl_embs.shape[0]
+                    x_t = panel["z0"][start:end].to(self.device)
+                    for prefix_idx in range(last_idx):
+                        p_ind = torch.full(
+                            (bsize,), prefix_idx, dtype=torch.long, device=x_t.device
+                        )
+                        x_t, _ = model.action_head.sample_mean_var_val(
+                            vl_embs=vl_embs,
+                            idx=p_ind,
+                            x_t=x_t,
+                            embodiment_id=emb_id,
+                            state_features=state_feat,
+                            mode="eval",
+                            denoise_steps=model.action_head.num_inference_timesteps,
+                            compute_values=False,
+                            backbone_output=backbone_out,
+                        )
+                    l_ind = torch.full(
+                        (bsize,), last_idx, dtype=torch.long, device=x_t.device
+                    )
+                    mean_last, std_last = model.action_head.sample_mean_var_val(
+                        vl_embs=vl_embs,
+                        idx=l_ind,
+                        x_t=x_t,
+                        embodiment_id=emb_id,
+                        state_features=state_feat,
+                        mode="train",
+                        denoise_steps=model.action_head.num_inference_timesteps,
+                        compute_values=False,
+                        backbone_output=backbone_out,
+                    )
+                mean_v = mean_last[:, :action_chunk, :action_dim].float()
+                std_v = std_last[:, :action_chunk, :action_dim].float()
+                x_next_v = panel["x_next"][start:end, :action_chunk, :action_dim].to(
+                    device=self.device, dtype=torch.float32
+                )
+                logp_v = model.action_head.get_logprob_norm(x_next_v, mean_v, std_v)
+                means_list.append(mean_v.cpu())
+                stds_list.append(std_v.cpu())
+                logp_list.append(logp_v.cpu())
+
+            out_path = Path(out_pt)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "panel_pt": str(panel_pt),
+                    "n_obs": n,
+                    "micro_batch": int(micro_batch),
+                    "rollout_param_dtypes": sorted(
+                        {str(p.dtype) for p in model.parameters()}
+                    ),
+                    "mean": torch.cat(means_list, dim=0),
+                    "std": torch.cat(stds_list, dim=0),
+                    "logp": torch.cat(logp_list, dim=0),
+                },
+                out_path,
+            )
+            self._logger.info(
+                "[POST_SYNC_PARITY] Saved live post-update synced rollout scores (n=%d) -> %s",
+                n,
+                out_path,
+            )
+        finally:
+            if self.enable_offload:
+                self.offload_model()

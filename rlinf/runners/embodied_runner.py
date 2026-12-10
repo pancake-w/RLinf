@@ -573,6 +573,21 @@ class EmbodiedRunner:
                 eval_metrics=eval_metrics,
             )
 
+        parity_panel = self.cfg.runner.get("post_update_sync_parity_panel", None)
+        if parity_panel:
+            from pathlib import Path
+
+            self.update_rollout_weights()
+            out_pt = str(
+                Path(self.cfg.runner.logger.log_path) / "post_sync_rollout_panel.pt"
+            )
+            self.rollout.score_cached_panel(
+                panel_pt=str(parity_panel),
+                out_pt=out_pt,
+                n_obs=8,
+                micro_batch=2,
+            ).wait()
+
         self._finish_run()
 
     def run_pipeline(self):
@@ -652,6 +667,21 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
+
+        parity_panel = self.cfg.runner.get("post_update_sync_parity_panel", None)
+        if parity_panel:
+            from pathlib import Path
+
+            self.update_rollout_weights()
+            out_pt = str(
+                Path(self.cfg.runner.logger.log_path) / "post_sync_rollout_panel.pt"
+            )
+            self.rollout.score_cached_panel(
+                panel_pt=str(parity_panel),
+                out_pt=out_pt,
+                n_obs=8,
+                micro_batch=2,
+            ).wait()
 
         self._finish_run()
 

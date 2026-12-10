@@ -1261,6 +1261,16 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             if not k.startswith("action_head.value_head.")
             and not k.startswith("action_head.reinflow_explore_noise_net.")
         }
+        # Reconcile tied word embedding alias (Qwen3VL lm_head == embed_tokens):
+        # FSDP full_state_dict breaks tensor storage sharing, causing save_pretrained to
+        # serialize a duplicate 1.2 GB FP32 lm_head tensor absent from the CT source shards.
+        lm_k = "backbone.model.lm_head.weight"
+        emb_k = "backbone.model.model.language_model.embed_tokens.weight"
+        src_index = src_path / "model.safetensors.index.json"
+        if lm_k in clean_state and emb_k in clean_state and src_index.is_file():
+            src_weight_map = json.loads(src_index.read_text()).get("weight_map", {})
+            if lm_k not in src_weight_map and torch.equal(clean_state[lm_k], clean_state[emb_k]):
+                del clean_state[lm_k]
         Gr00tN1d7.save_pretrained(self, str(out_path), state_dict=clean_state)
 
         for fname in (
