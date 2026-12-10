@@ -129,6 +129,15 @@ _FORWARD_INPUT_MODEL_KEYS = {
     "image_sizes",
 }
 
+_CACHED_BACKBONE_PREFIX = "_cached_backbone_"
+_CACHED_BACKBONE_OMITTED_INPUT_KEYS = {
+    "input_ids",
+    "attention_mask",
+    "pixel_values",
+    "image_grid_thw",
+    "image_sizes",
+}
+
 
 def _resolve_env_action_dim(action_dim: int | None, valid_action_dim: int) -> int:
     """Resolve the environment-facing action dim, clamped by ``valid_action_dim``."""
@@ -926,6 +935,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         self.model_path = Path(local_model_path)
         self.compute_dtype = compute_dtype
         self.output_action_chunks = output_action_chunks
+        self._verified_backbone_strictly_frozen: bool | None = None
 
         self.action_head = FlowMatchingActionHeadForRLActionPrediction(
             config, rl_head_config, output_action_chunks
@@ -1035,6 +1045,125 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         else:
             raise NotImplementedError(f"Unsupported forward_type={forward_type!r}")
 
+    def verify_and_latch_backbone_freeze_status(
+        self,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Inspect true original backbone parameters OUTSIDE FSDP.forward() and latch freeze state.
+
+        Must be called outside FSDP.forward() (e.g., from Actor init_worker right after
+        FSDP wrapping and optimizer creation) so every parameter has its true orig
+        requires_grad flag rather than temporary mixed-root FlatParameter views.
+        """
+        cfg_frozen = (
+            not getattr(self.config, "tune_llm", False)
+            and not getattr(self.config, "tune_visual", False)
+            and int(getattr(self.config, "tune_top_llm_layers", 0) or 0) == 0
+        )
+        no_req_grad = not any(p.requires_grad for p in self.backbone.parameters())
+        no_opt_member = True
+        if optimizer is not None:
+            opt_ids = {
+                id(p)
+                for group in optimizer.param_groups
+                for p in group["params"]
+            }
+            no_opt_member = not any(
+                id(p) in opt_ids for p in self.backbone.parameters()
+            )
+        is_frozen = bool(cfg_frozen and no_req_grad and no_opt_member)
+        self._verified_backbone_strictly_frozen = is_frozen
+        return is_frozen
+
+    def _backbone_is_strictly_frozen(self) -> bool:
+        """Return True iff every VLM backbone parameter is strictly frozen.
+
+        When ``verify_and_latch_backbone_freeze_status`` was called outside FSDP.forward()
+        (checking true orig-param requires_grad and optimizer membership), uses the latched
+        verdict plus leaf/child-FSDP checks so mixed-root FSDP views cannot cause either
+        false positives (suppressing gradients on a trainable root weight) or false alarms.
+        When not latched, checks ``p.requires_grad`` strictly (fail-safe: never skips
+        non-leaf views).
+        """
+        if getattr(self.config, "tune_llm", False) or getattr(
+            self.config, "tune_visual", False
+        ):
+            return False
+        if int(getattr(self.config, "tune_top_llm_layers", 0) or 0) > 0:
+            return False
+        if self._verified_backbone_strictly_frozen is not None:
+            if not self._verified_backbone_strictly_frozen:
+                return False
+            if any(p.is_leaf and p.requires_grad for p in self.backbone.parameters()):
+                return False
+            for mod in self.backbone.modules():
+                flat_p = getattr(mod, "_flat_param", None)
+                if torch.is_tensor(flat_p) and flat_p.requires_grad:
+                    return False
+            return True
+        return not any(p.requires_grad for p in self.backbone.parameters())
+
+    def _assert_oven_exact_token_length(self, inputs: dict[str, Any]) -> None:
+        """Ensure fixed-prompt Oven batches have zero silent right-padding tokens.
+
+        GR00T N1.7's ``vl_self_attention`` runs unmasked self-attention over all backbone
+        tokens; enforcing exact active length == padding_value (202) prevents silent
+        padding corruption if a shorter row ever enters a batch.
+        """
+        if self.obs_converter_type != "r2s2r_oven":
+            return
+        pad_val = int(getattr(self, "padding_value", 0) or 0)
+        if pad_val <= 0:
+            return
+        for key in ("attention_mask", f"{_CACHED_BACKBONE_PREFIX}backbone_attention_mask"):
+            mask = inputs.get(key)
+            if torch.is_tensor(mask) and mask.ndim >= 2:
+                seq_len = int(mask.shape[-1])
+                valid_per_row = mask.bool().sum(dim=-1)
+                if seq_len != pad_val or not bool((valid_per_row == pad_val).all().item()):
+                    raise ValueError(
+                        f"Oven recipe requires exact {pad_val} valid tokens per row with zero "
+                        f"right-padding (key={key}, seq_len={seq_len}, "
+                        f"min_valid={int(valid_per_row.min().item())}, "
+                        f"max_valid={int(valid_per_row.max().item())})."
+                    )
+
+    def _cache_frozen_backbone_enabled(self) -> bool:
+        """Check whether rollout-to-actor frozen VLM feature caching is enabled."""
+        enabled = bool(
+            self.action_head.rl_config.get("cache_frozen_backbone_features", False)
+        )
+        if enabled and not self._backbone_is_strictly_frozen():
+            raise ValueError(
+                "rl_head_config.cache_frozen_backbone_features=True requires a strictly "
+                "frozen backbone (tune_llm=False, tune_visual=False, tune_top_llm_layers=0, "
+                "all backbone parameters requires_grad=False)."
+            )
+        return enabled
+
+    def _prepare_action_inputs_only(
+        self,
+        inputs: dict[str, Any],
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> BatchFeature:
+        """Mirror Gr00tN1d7.prepare_input for action_head inputs without backbone fields."""
+        action_inputs = self.action_head.prepare_input(inputs)
+        dev = self.device if device is None else device
+        dt = self.dtype if dtype is None else dtype
+        out = {}
+        for k, v in action_inputs.items():
+            if torch.is_tensor(v):
+                out[k] = (
+                    v.to(device=dev, dtype=dt)
+                    if torch.is_floating_point(v)
+                    else v.to(device=dev)
+                )
+            else:
+                out[k] = v
+        return BatchFeature(data=out)
+
     def sft_forward(self, data: dict[str, Any], **kwargs) -> torch.Tensor:
         """Auxiliary masked flow-matching SFT forward pass for F4R Stage II (Eq. 9).
 
@@ -1054,7 +1183,11 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             else:
                 batch[key] = value
         backbone_inputs, action_inputs = self.prepare_input(batch)
-        backbone_outputs = self.backbone(backbone_inputs)
+        if self._backbone_is_strictly_frozen():
+            with torch.no_grad():
+                backbone_outputs = self.backbone(backbone_inputs)
+        else:
+            backbone_outputs = self.backbone(backbone_inputs)
         action_outputs = Gr00tN1d7ActionHead.forward(
             self.action_head, backbone_outputs, action_inputs
         )
@@ -1071,16 +1204,53 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     ) -> dict[str, Any]:
         """Actor forward pass: recompute log-probs/values from cached rollouts."""
         normalized_input = _normalize_gr00t_forward_inputs(forward_inputs)
+        self._assert_oven_exact_token_length(normalized_input)
         normalized_input = _canonicalize_gr00t_text_forward_inputs(
             normalized_input,
             getattr(self, "padding_value", 0),
         )
-
-        backbone_inputs, action_inputs = self.prepare_input(normalized_input)
-        backbone_outputs = self.backbone(backbone_inputs)
+        self._assert_oven_exact_token_length(forward_inputs)
 
         chains = forward_inputs["chains"]
         denoise_inds = forward_inputs["denoise_inds"]
+
+        cached_backbone_tensors = {
+            k[len(_CACHED_BACKBONE_PREFIX) :]: v
+            for k, v in forward_inputs.items()
+            if k.startswith(_CACHED_BACKBONE_PREFIX) and torch.is_tensor(v)
+        }
+        if cached_backbone_tensors:
+            if not self._backbone_is_strictly_frozen():
+                raise ValueError(
+                    "Received cached frozen backbone features in default_forward, but "
+                    "backbone is not strictly frozen."
+                )
+            device = chains.device
+            vlln = getattr(self.action_head, "vlln", None)
+            target_dtype = (
+                vlln.weight.dtype
+                if (vlln is not None and hasattr(vlln, "weight"))
+                else self.compute_dtype
+            )
+            bk_data = {}
+            for k, v in cached_backbone_tensors.items():
+                if torch.is_floating_point(v):
+                    bk_data[k] = v.to(device=device, dtype=target_dtype)
+                else:
+                    bk_data[k] = v.to(device=device)
+            # Fresh BatchFeature prevents action_head._process_backbone_output from
+            # mutating rollout-buffered tensors across PPO epochs.
+            backbone_outputs = BatchFeature(data=bk_data)
+            action_inputs = self._prepare_action_inputs_only(
+                normalized_input, device=device, dtype=target_dtype
+            )
+        else:
+            backbone_inputs, action_inputs = self.prepare_input(normalized_input)
+            if self._backbone_is_strictly_frozen():
+                with torch.no_grad():
+                    backbone_outputs = self.backbone(backbone_inputs)
+            else:
+                backbone_outputs = self.backbone(backbone_inputs)
         log_probs, value_t = self.action_head(
             backbone_output=backbone_outputs,
             action_input=action_inputs,
@@ -1252,6 +1422,11 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
 
         out_path = Path(out_dir).expanduser().resolve()
         out_path.mkdir(parents=True, exist_ok=True)
+        # Invalidate any pre-existing completion sentinel BEFORE writing so an
+        # interrupted overwrite can never leave a stale .export_complete marker.
+        sentinel_final = out_path / ".export_complete"
+        if sentinel_final.exists():
+            sentinel_final.unlink()
         src_path = Path(source_checkpoint_dir or self.model_path).expanduser().resolve()
 
         raw_sd = state_dict if state_dict is not None else self.state_dict()
@@ -1288,12 +1463,16 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             "video_preprocessor_config.json",
         ):
             src_f = src_path / fname
-            if src_f.is_file() and not (out_path / fname).exists():
+            if src_f.is_file():
                 shutil.copy2(src_f, out_path / fname)
         for dname in ("processor", "experiment_cfg"):
             src_d = src_path / dname
             dst_d = out_path / dname
-            if src_d.is_dir() and not dst_d.exists():
+            if src_d.is_dir():
+                if dst_d.is_symlink() or dst_d.is_file():
+                    dst_d.unlink()
+                elif dst_d.exists():
+                    shutil.rmtree(dst_d)
                 shutil.copytree(src_d, dst_d)
         # Preserve r2s2r_task_prompt and custom keys from source config.json.
         src_cfg_file = src_path / "config.json"
@@ -1306,6 +1485,25 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
                     dst_cfg[k] = src_cfg[k]
             dst_cfg["architectures"] = ["Gr00tN1d7"]
             dst_cfg_file.write_text(json.dumps(dst_cfg, indent=2) + "\n")
+        # Atomically mark deployment export complete ONLY after weights, processor,
+        # and rewritten config.json are all flushed to disk.
+        import os
+        import uuid
+
+        sentinel_tmp = out_path / ".export_complete.tmp"
+        sentinel_tmp.write_text(
+            json.dumps(
+                {
+                    "export_id": uuid.uuid4().hex,
+                    "n_tensors": len(clean_state),
+                    "has_config": dst_cfg_file.is_file(),
+                    "has_index": (out_path / "model.safetensors.index.json").is_file(),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        os.replace(sentinel_tmp, sentinel_final)
         return out_path
 
     @staticmethod
@@ -1369,6 +1567,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             normalized_input,
             self.compute_dtype,
         )
+        self._assert_oven_exact_token_length(normalized_input)
         normalized_input = _canonicalize_gr00t_text_forward_inputs(
             normalized_input,
             getattr(self, "padding_value", 0),
@@ -1458,6 +1657,17 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
 
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
         backbone_outputs = self.backbone(backbone_inputs)
+
+        # Snapshot raw frozen VLM outputs BEFORE action_head.get_rl_action mutates
+        # backbone_outputs.backbone_features in-place via _process_backbone_output.
+        cached_backbone: dict[str, torch.Tensor] = {}
+        if self._cache_frozen_backbone_enabled():
+            for bk_key, bk_val in backbone_outputs.items():
+                if torch.is_tensor(bk_val):
+                    cached_backbone[f"{_CACHED_BACKBONE_PREFIX}{bk_key}"] = (
+                        bk_val.detach().clone()
+                    )
+
         action_head_outputs, rlinf_outputs = self.action_head.get_rl_action(
             backbone_outputs, action_inputs, mode=mode
         )
@@ -1470,11 +1680,13 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         stashed_forward_inputs = {
             key: _batchify_gr00t_forward_input(key, value, batch_size)
             for key, value in normalized_input.items()
+            if not (cached_backbone and key in _CACHED_BACKBONE_OMITTED_INPUT_KEYS)
         }
         forward_inputs = {
             "chains": rlinf_outputs["chains"],
             "denoise_inds": rlinf_outputs["denoise_inds"],
             **stashed_forward_inputs,
+            **cached_backbone,
         }
         result = {
             "prev_logprobs": rlinf_outputs["prev_logprobs"],

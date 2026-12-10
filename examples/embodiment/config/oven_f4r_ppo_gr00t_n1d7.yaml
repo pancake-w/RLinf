@@ -163,7 +163,15 @@ actor:
       # Match rollout scoring micro-batch to actor.micro_batch_size so 52-layer BF16
       # Qwen3VL + DiT kernels match bit-for-bit (0 behavior-policy gap across shuffling).
       rollout_micro_batch_size: ${actor.micro_batch_size}
-      padding_value: 570
+      # Optional exact acceleration when VLM backbone is strictly frozen (tune_llm=false,
+      # tune_visual=false): snapshot raw backbone outputs during rollout and reuse across
+      # recompute_logprobs + PPO epochs (trainable vlln/projector/DiT/value_head run fresh).
+      cache_frozen_backbone_features: False
+      # Exact native Oven prompt+dual-camera sequence length (176 visual + 26 text = 202),
+      # matching CT-20k SFT, Aux-SFT, and serve_groot.py deployment bit-for-bit (0.0 diff).
+      # Avoids unmasked right-padding drift in vl_self_attention (pad=570 shifted actions by 16.7 mm)
+      # and cuts cached VLM backbone footprint & attention FLOPs by 2.8x / ~8x.
+      padding_value: 202
 
   optim:
     lr: 5.0e-6

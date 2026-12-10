@@ -138,6 +138,29 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        unwrapped_model = (
+            self.model.module if hasattr(self.model, "module") else self.model
+        )
+        bk_frozen_latched = None
+        if hasattr(unwrapped_model, "verify_and_latch_backbone_freeze_status"):
+            bk_frozen_latched = unwrapped_model.verify_and_latch_backbone_freeze_status(
+                optimizer=getattr(self, "optimizer", None)
+            )
+            if (
+                bool(
+                    OmegaConf.select(
+                        self.cfg,
+                        "actor.model.rl_head_config.cache_frozen_backbone_features",
+                        default=False,
+                    )
+                )
+                and not bk_frozen_latched
+            ):
+                raise ValueError(
+                    "actor.model.rl_head_config.cache_frozen_backbone_features=True "
+                    "requires a strictly frozen backbone outside FSDP.forward() with "
+                    "zero backbone parameters requiring grad or present in the optimizer."
+                )
         if self._rank == 0 and getattr(self, "optimizer", None) is not None:
             opt_ids = {
                 id(p)
@@ -168,13 +191,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     lowbit = float((p_cpu - p_cpu.to(torch.bfloat16).float()).abs().max().item())
                     fp32_sample = (pname, str(p.dtype), lowbit, [round(float(x), 8) for x in p_cpu.flatten()[:4]])
             self.logger.info(
-                "[FSDP_AUDIT_PRE] opt_param_dtypes=%s n_opt_tensors(total=%d, visual=%d, llm=%d, action_head=%d, value_head=%d) sample=%s",
+                "[FSDP_AUDIT_PRE] opt_param_dtypes=%s n_opt_tensors(total=%d, visual=%d, llm=%d, action_head=%d, value_head=%d) backbone_strictly_frozen=%s sample=%s",
                 opt_dtypes,
                 len(opt_ids),
                 n_vis,
                 n_llm,
                 n_ah,
                 n_vh,
+                bk_frozen_latched,
                 fp32_sample,
             )
         if self._deferred_sft_loader:
@@ -842,6 +866,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
+                if bool(self.cfg.actor.get("fail_on_nonfinite_grad", False)):
+                    import math
+
+                    if not math.isfinite(float(grad_norm)):
+                        raise RuntimeError(
+                            f"Non-finite actor grad_norm={grad_norm!r} detected "
+                            "under actor.fail_on_nonfinite_grad=True; halting training."
+                        )
                 export_opt_dir = self.cfg.actor.get("export_per_opt_step_dir", None)
                 if (
                     export_opt_dir

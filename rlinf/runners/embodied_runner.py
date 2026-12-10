@@ -190,6 +190,7 @@ class EmbodiedRunner:
             return
 
         self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
+        self._resumed_from_dir = str(resume_dir)
         self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
         assert os.path.exists(actor_checkpoint_path), (
@@ -336,10 +337,319 @@ class EmbodiedRunner:
                 eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
                 self.metric_logger.log(data=eval_metrics, step=step)
 
+        self._last_saved_step = None
+
         if save_model:
             self._save_checkpoint()
+            self._last_saved_step = int(self.global_step)
 
         return eval_metrics
+
+    def _write_atomic_runner_json(self, filename: str, payload: dict) -> str:
+        import json
+        from pathlib import Path
+
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = out_dir / f".{filename}.tmp"
+        dst = out_dir / filename
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp, dst)
+        return str(dst)
+
+    def _enforce_step_guards(self, logging_metrics: dict) -> None:
+        """Enforce in-process stop/pause invariants immediately after each update."""
+        import math
+
+        step_num = int(self.global_step)
+        if bool(self.cfg.runner.get("fail_on_nonfinite_metrics", False)):
+            checked_keys = (
+                "train/actor/total_loss",
+                "train/actor/policy_loss",
+                "train/actor/approx_kl",
+                "train/actor/clip_fraction",
+                "train/actor/grad_norm",
+                "train/critic/value_loss",
+                "train/sft_loss",
+                "train/ppo_loss",
+            )
+            bad = {}
+            for key in checked_keys:
+                if key in logging_metrics:
+                    val = float(logging_metrics[key])
+                    if not math.isfinite(val):
+                        bad[key] = repr(logging_metrics[key])
+            if bad:
+                reason = {
+                    "action": "STOP",
+                    "reason": "nonfinite_metric",
+                    "global_step": step_num,
+                    "bad_metrics": bad,
+                }
+                self._write_atomic_runner_json("PAUSE_REASON.json", reason)
+                raise RuntimeError(f"Non-finite training metric(s) at step {step_num}: {bad}")
+
+        max_kl = self.cfg.runner.get("max_update_approx_kl", None)
+        if max_kl is not None and "train/actor/approx_kl" in logging_metrics:
+            kl_val = float(logging_metrics["train/actor/approx_kl"])
+            if not math.isfinite(kl_val) or kl_val > float(max_kl):
+                reason = {
+                    "action": "PAUSE",
+                    "reason": "approx_kl_exceeded",
+                    "global_step": step_num,
+                    "value": kl_val,
+                    "threshold": float(max_kl),
+                }
+                self._write_atomic_runner_json("PAUSE_REASON.json", reason)
+                raise RuntimeError(
+                    f"Paused at step {step_num}: train/actor/approx_kl={kl_val:.6f} > {float(max_kl):.6f}"
+                )
+
+        max_clip = self.cfg.runner.get("max_update_clip_fraction", None)
+        if max_clip is not None and "train/actor/clip_fraction" in logging_metrics:
+            clip_val = float(logging_metrics["train/actor/clip_fraction"])
+            if not math.isfinite(clip_val) or clip_val > float(max_clip):
+                reason = {
+                    "action": "PAUSE",
+                    "reason": "clip_fraction_exceeded",
+                    "global_step": step_num,
+                    "value": clip_val,
+                    "threshold": float(max_clip),
+                }
+                self._write_atomic_runner_json("PAUSE_REASON.json", reason)
+                raise RuntimeError(
+                    f"Paused at step {step_num}: train/actor/clip_fraction={clip_val:.6f} > {float(max_clip):.6f}"
+                )
+
+        block_n = self.cfg.runner.get("zero_progress_block_steps", None)
+        if block_n is not None and int(block_n) > 0:
+            raw_n_traj = logging_metrics.get("env/num_trajectories", 0.0)
+            raw_succ = logging_metrics.get(
+                "env/success_once",
+                logging_metrics.get("env/cross_boundary_success", 0.0),
+            )
+            n_traj = 0.0 if raw_n_traj is None else float(raw_n_traj)
+            succ_rate = 0.0 if raw_succ is None else float(raw_succ)
+            if not math.isfinite(n_traj) or not math.isfinite(succ_rate):
+                reason = {
+                    "action": "STOP",
+                    "reason": "nonfinite_progress_metric",
+                    "global_step": step_num,
+                    "env/num_trajectories": repr(raw_n_traj),
+                    "env/success_rate": repr(raw_succ),
+                }
+                self._write_atomic_runner_json("PAUSE_REASON.json", reason)
+                raise RuntimeError(
+                    f"Non-finite progress metric at step {step_num}: "
+                    f"num_trajectories={raw_n_traj!r}, success_rate={raw_succ!r}"
+                )
+            self._guard_block_completions = getattr(self, "_guard_block_completions", 0.0) + n_traj
+            self._guard_block_successes = getattr(self, "_guard_block_successes", 0.0) + (n_traj * succ_rate)
+            self._guard_block_updates = getattr(self, "_guard_block_updates", 0) + 1
+            if self._guard_block_updates >= int(block_n):
+                comps = self._guard_block_completions
+                succs = self._guard_block_successes
+                self._guard_block_completions = 0.0
+                self._guard_block_successes = 0.0
+                self._guard_block_updates = 0
+                if (
+                    not math.isfinite(comps)
+                    or not math.isfinite(succs)
+                    or comps <= 0.0
+                    or succs <= 0.0
+                ):
+                    reason = {
+                        "action": "PAUSE",
+                        "reason": "zero_completions_or_successes_in_block",
+                        "global_step": step_num,
+                        "block_steps": int(block_n),
+                        "block_completions": comps,
+                        "block_successes": succs,
+                    }
+                    self._write_atomic_runner_json("PAUSE_REASON.json", reason)
+                    raise RuntimeError(
+                        f"Paused at step {step_num}: {int(block_n)}-update block had "
+                        f"completions={comps:.1f}, successes={succs:.1f}"
+                    )
+
+    @staticmethod
+    def _is_valid_checkpoint_approval(
+        data: object, expected_step: int, expected_export_id: str
+    ) -> bool:
+        return (
+            isinstance(data, dict)
+            and type(data.get("step")) is int
+            and data.get("step") == int(expected_step)
+            and isinstance(expected_export_id, str)
+            and bool(expected_export_id)
+            and isinstance(data.get("export_id"), str)
+            and data.get("export_id") == expected_export_id
+            and data.get("gate_continue_pass") is True
+            and data.get("astra_verdict") == "GO"
+        )
+
+    def _reconcile_resume_hold_and_pause(self) -> bool:
+        """Enforce pending PAUSE_REASON, ABORT, or checkpoint approval BEFORE any resumed rollout.
+
+        Returns True to proceed with training loop, False to abort cleanly.
+        """
+        from pathlib import Path
+
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        pause_path = out_dir / "PAUSE_REASON.json"
+        if pause_path.is_file():
+            raise RuntimeError(
+                f"Refusing to start/resume while unresolved pause file exists: "
+                f"{pause_path} ({pause_path.read_text().strip()})"
+            )
+
+        if int(self.global_step) <= 0 or not bool(
+            self.cfg.runner.get("hold_after_save_for_approval", False)
+        ):
+            return True
+
+        step_now = int(self.global_step)
+        abort_path = out_dir / f"ABORT_step_{step_now}.json"
+        if abort_path.is_file():
+            self.logger.warning(
+                "[CHECKPOINT_HOLD] Abort marker present on resume at step %d: %s",
+                step_now,
+                abort_path.read_text(),
+            )
+            return False
+
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        await_path = out_dir / f"AWAITING_APPROVAL_step_{step_now}.json"
+        at_checkpoint_boundary = (
+            (save_interval > 0 and step_now % save_interval == 0)
+            or await_path.is_file()
+        )
+        if at_checkpoint_boundary:
+            self._last_saved_step = step_now
+            return self._maybe_hold_for_checkpoint_approval()
+        return True
+
+    def _maybe_hold_for_checkpoint_approval(self) -> bool:
+        """Block after checkpoint save until n200 gate_continue_pass + Astra GO approval file arrives.
+
+        Returns True to continue training, False to abort cleanly.
+        """
+        saved_step = getattr(self, "_last_saved_step", None)
+        self._last_saved_step = None
+        if saved_step is None or not bool(
+            self.cfg.runner.get("hold_after_save_for_approval", False)
+        ):
+            return True
+
+        import json
+        from pathlib import Path
+
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        default_ckpt_dir = (
+            out_dir
+            / str(self.cfg.runner.logger.experiment_name)
+            / f"checkpoints/global_step_{saved_step}"
+        )
+        resumed_dir = getattr(self, "_resumed_from_dir", None)
+        if (
+            resumed_dir
+            and parse_global_step_from_checkpoint_path(resumed_dir) == int(saved_step)
+            and Path(resumed_dir).is_dir()
+        ):
+            ckpt_dir = Path(resumed_dir)
+        else:
+            ckpt_dir = default_ckpt_dir
+        deploy_dir = ckpt_dir / "actor" / "deploy_gr00t"
+        sentinel = deploy_dir / ".export_complete"
+        if not sentinel.is_file():
+            raise RuntimeError(
+                f"Checkpoint export at step {saved_step} missing atomic sentinel: {sentinel}"
+            )
+        try:
+            sentinel_meta = json.loads(sentinel.read_text())
+        except Exception as exc:
+            raise RuntimeError(
+                f"Checkpoint export at step {saved_step} has unreadable sentinel {sentinel}: {exc}"
+            ) from exc
+        export_id = sentinel_meta.get("export_id") if isinstance(sentinel_meta, dict) else None
+        if not isinstance(export_id, str) or not export_id.strip():
+            raise RuntimeError(
+                f"Checkpoint export at step {saved_step} missing valid export_id in {sentinel}: {sentinel_meta!r}"
+            )
+
+        payload = {
+            "global_step": int(saved_step),
+            "max_steps": int(self.max_steps),
+            "checkpoint_dir": str(ckpt_dir),
+            "deploy_gr00t_dir": str(deploy_dir),
+            "export_complete": True,
+            "export_id": export_id,
+            "requires": {
+                "step": int(saved_step),
+                "export_id": export_id,
+                "frozen_n200_vid8_gate_continue_pass": True,
+                "min_successes_out_of_200": 120,
+                "astra_verdict": "GO",
+            },
+        }
+        if int(saved_step) >= int(self.max_steps):
+            self._write_atomic_runner_json(
+                f"AWAITING_FINAL_AUDIT_step_{saved_step}.json", payload
+            )
+            self.logger.info(
+                "[CHECKPOINT_HOLD] Final step %d (export_id=%s) saved & marked awaiting final n200 + Astra acceptance.",
+                saved_step,
+                export_id,
+            )
+            return True
+
+        await_path = self._write_atomic_runner_json(
+            f"AWAITING_APPROVAL_step_{saved_step}.json", payload
+        )
+        approve_path = out_dir / f"APPROVED_step_{saved_step}.json"
+        abort_path = out_dir / f"ABORT_step_{saved_step}.json"
+        poll_s = float(self.cfg.runner.get("approval_poll_interval_s", 15.0))
+        self.logger.info(
+            "[CHECKPOINT_HOLD] Holding BEFORE step %d (%s, export_id=%s). Waiting for %s (step=%d, export_id=%s, gate_continue_pass=true, astra_verdict='GO') or %s.",
+            saved_step + 1,
+            await_path,
+            export_id,
+            approve_path,
+            saved_step,
+            export_id,
+            abort_path,
+        )
+        while True:
+            if abort_path.is_file():
+                self.logger.warning(
+                    "[CHECKPOINT_HOLD] Abort marker detected at step %d: %s",
+                    saved_step,
+                    abort_path.read_text(),
+                )
+                return False
+            if approve_path.is_file():
+                try:
+                    data = json.loads(approve_path.read_text())
+                except Exception:
+                    time.sleep(1.0)
+                    continue
+                if self._is_valid_checkpoint_approval(data, saved_step, export_id):
+                    self.logger.info(
+                        "[CHECKPOINT_HOLD] Approval verified for step %d (export_id=%s, %s). Resuming into step %d.",
+                        saved_step,
+                        export_id,
+                        data,
+                        saved_step + 1,
+                    )
+                    return True
+                self.logger.warning(
+                    "[CHECKPOINT_HOLD] Ignoring invalid/stale approval file %s (expected step=%d, export_id=%s): %s",
+                    approve_path,
+                    saved_step,
+                    export_id,
+                    data,
+                )
+            time.sleep(poll_s)
 
     def _log_step_metrics(
         self,
@@ -460,6 +770,7 @@ class EmbodiedRunner:
         self.print_metrics_table_async(
             step, self.max_steps, start_time, logging_metrics, start_step
         )
+        self._enforce_step_guards(logging_metrics)
 
     def _finish_run(self) -> None:
         self.metric_logger.finish()
@@ -490,6 +801,10 @@ class EmbodiedRunner:
     def run(self):
         if self.cfg.runner.get("use_training_pipeline", False):
             return self.run_pipeline()
+
+        if not self._reconcile_resume_hold_and_pause():
+            self._finish_run()
+            return
 
         start_step = self.global_step
         start_time = time.time()
@@ -572,11 +887,25 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
+            if not self._maybe_hold_for_checkpoint_approval():
+                break
 
         parity_panel = self.cfg.runner.get("post_update_sync_parity_panel", None)
         if parity_panel:
             from pathlib import Path
 
+            parity_mb = int(
+                self.cfg.runner.get(
+                    "post_update_sync_parity_micro_batch",
+                    self.cfg.actor.micro_batch_size,
+                )
+            )
+            parity_n_obs = int(
+                self.cfg.runner.get(
+                    "post_update_sync_parity_n_obs",
+                    max(8, parity_mb),
+                )
+            )
             self.update_rollout_weights()
             out_pt = str(
                 Path(self.cfg.runner.logger.log_path) / "post_sync_rollout_panel.pt"
@@ -584,13 +913,17 @@ class EmbodiedRunner:
             self.rollout.score_cached_panel(
                 panel_pt=str(parity_panel),
                 out_pt=out_pt,
-                n_obs=8,
-                micro_batch=2,
+                n_obs=parity_n_obs,
+                micro_batch=parity_mb,
             ).wait()
 
         self._finish_run()
 
     def run_pipeline(self):
+        if not self._reconcile_resume_hold_and_pause():
+            self._finish_run()
+            return
+
         start_step = self.global_step
         start_time = time.time()
         for _step in range(start_step, self.max_steps):
@@ -667,11 +1000,25 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
+            if not self._maybe_hold_for_checkpoint_approval():
+                break
 
         parity_panel = self.cfg.runner.get("post_update_sync_parity_panel", None)
         if parity_panel:
             from pathlib import Path
 
+            parity_mb = int(
+                self.cfg.runner.get(
+                    "post_update_sync_parity_micro_batch",
+                    self.cfg.actor.micro_batch_size,
+                )
+            )
+            parity_n_obs = int(
+                self.cfg.runner.get(
+                    "post_update_sync_parity_n_obs",
+                    max(8, parity_mb),
+                )
+            )
             self.update_rollout_weights()
             out_pt = str(
                 Path(self.cfg.runner.logger.log_path) / "post_sync_rollout_panel.pt"
@@ -679,8 +1026,8 @@ class EmbodiedRunner:
             self.rollout.score_cached_panel(
                 panel_pt=str(parity_panel),
                 out_pt=out_pt,
-                n_obs=8,
-                micro_batch=2,
+                n_obs=parity_n_obs,
+                micro_batch=parity_mb,
             ).wait()
 
         self._finish_run()
