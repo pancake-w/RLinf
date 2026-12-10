@@ -146,48 +146,51 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.offload_param_and_grad()
             self.offload_optimizer()
 
+    def _export_gr00t_deploy_checkpoint(self, deploy_dir) -> None:
+        """Collectively gather FSDP weights on all ranks and write deploy_gr00t on rank 0."""
+        import gc
+        from pathlib import Path
+
+        full_sd = self.get_model_state_dict(cpu_offload=True, full_state_dict=True)
+        if self._rank == 0:
+            unwrapped = (
+                self.model.module
+                if hasattr(self.model, "module")
+                else self.model
+            )
+            target = Path(deploy_dir)
+            unwrapped.export_deployment_checkpoint(
+                target,
+                source_checkpoint_dir=self.cfg.actor.model.model_path,
+                state_dict=full_sd,
+            )
+            self.logger.info(
+                "Exported native serve_groot.py deployment checkpoint -> %s",
+                target,
+            )
+        del full_sd
+        gc.collect()
+
     def save_checkpoint(self, save_base_path, step):
         is_gr00t_n1d7 = (
             SupportedModel(self.cfg.actor.model.model_type)
             == SupportedModel.GR00T_N1D7
         )
-        restore_weight_offload = self.is_weight_offloaded
+        restore_weight_offload = bool(self.is_weight_offloaded)
         if is_gr00t_n1d7 and restore_weight_offload:
             self.load_param_and_grad(self.device)
         try:
             super().save_checkpoint(save_base_path, step)
             if is_gr00t_n1d7:
-                # Shards stay CUDA-resident here so full-state FSDP gather succeeds
-                # without triggering a second CPU<->GPU reload cycle.
-                full_sd = self.get_model_state_dict(
-                    cpu_offload=True, full_state_dict=True
-                )
-                if self._rank == 0:
-                    import gc
-                    from pathlib import Path
+                from pathlib import Path
 
-                    unwrapped = (
-                        self.model.module
-                        if hasattr(self.model, "module")
-                        else self.model
-                    )
-                    base_path = Path(save_base_path)
-                    deploy_dir = (
-                        base_path / "deploy_gr00t"
-                        if base_path.name == "actor"
-                        else base_path / "actor" / "deploy_gr00t"
-                    )
-                    unwrapped.export_deployment_checkpoint(
-                        deploy_dir,
-                        source_checkpoint_dir=self.cfg.actor.model.model_path,
-                        state_dict=full_sd,
-                    )
-                    del full_sd
-                    gc.collect()
-                    self.logger.info(
-                        "Exported native serve_groot.py deployment checkpoint -> %s",
-                        deploy_dir,
-                    )
+                base_path = Path(save_base_path)
+                deploy_dir = (
+                    base_path / "deploy_gr00t"
+                    if base_path.name == "actor"
+                    else base_path / "actor" / "deploy_gr00t"
+                )
+                self._export_gr00t_deploy_checkpoint(deploy_dir)
         finally:
             if (
                 is_gr00t_n1d7
@@ -803,6 +806,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
+                export_opt_dir = self.cfg.actor.get("export_per_opt_step_dir", None)
+                if (
+                    export_opt_dir
+                    and SupportedModel(self.cfg.actor.model.model_type)
+                    == SupportedModel.GR00T_N1D7
+                ):
+                    from pathlib import Path
+
+                    self._pilot_opt_step = getattr(self, "_pilot_opt_step", 0) + 1
+                    self._export_gr00t_deploy_checkpoint(
+                        Path(str(export_opt_dir))
+                        / f"opt_step_{self._pilot_opt_step:02d}"
+                        / "deploy_gr00t"
+                    )
                 data = {
                     "actor/grad_norm": grad_norm,
                     "actor/lr": lr_list[0],

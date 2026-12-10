@@ -353,36 +353,44 @@ class R2S2ROvenEnv(gym.Env):
             base_n = self._num_envs // self.subproc_workers
             rem = self._num_envs % self.subproc_workers
             cursor = 0
-            for w_idx in range(self.subproc_workers):
-                cnt = base_n + (1 if w_idx < rem else 0)
-                start = cursor
-                cursor += cnt
-                parent_conn, child_conn = ctx.Pipe(duplex=True)
-                proc = ctx.Process(
-                    target=_oven_subproc_worker,
-                    args=(
-                        child_conn,
-                        cfg_plain,
-                        cnt,
-                        int(seed_offset),
-                        int(total_num_processes),
-                        bool(record_metrics),
-                        int(self._lane_idx_offset + start),
-                    ),
-                    daemon=True,
-                )
-                proc.start()
-                child_conn.close()
-                self._worker_procs.append(proc)
-                self._worker_conns.append(parent_conn)
-                self._worker_slices.append((start, start + cnt))
-            for w_idx, conn in enumerate(self._worker_conns):
-                status, payload = conn.recv()
-                if status != "ready":
-                    self.close()
-                    raise RuntimeError(
-                        f"R2S2ROvenEnv subproc worker {w_idx} failed to initialize:\n{payload}"
+            try:
+                for w_idx in range(self.subproc_workers):
+                    cnt = base_n + (1 if w_idx < rem else 0)
+                    start = cursor
+                    cursor += cnt
+                    parent_conn, child_conn = ctx.Pipe(duplex=True)
+                    proc = ctx.Process(
+                        target=_oven_subproc_worker,
+                        args=(
+                            child_conn,
+                            cfg_plain,
+                            cnt,
+                            int(seed_offset),
+                            int(total_num_processes),
+                            bool(record_metrics),
+                            int(self._lane_idx_offset + start),
+                        ),
+                        daemon=True,
                     )
+                    try:
+                        proc.start()
+                    except BaseException:
+                        parent_conn.close()
+                        child_conn.close()
+                        raise
+                    child_conn.close()
+                    self._worker_procs.append(proc)
+                    self._worker_conns.append(parent_conn)
+                    self._worker_slices.append((start, start + cnt))
+                for w_idx, conn in enumerate(self._worker_conns):
+                    status, payload = conn.recv()
+                    if status != "ready":
+                        raise RuntimeError(
+                            f"R2S2ROvenEnv subproc worker {w_idx} failed to initialize:\n{payload}"
+                        )
+            except BaseException:
+                self.close()
+                raise
             return
 
         self.r2s2r_root = _ensure_r2s2r_on_path(cfg.get("r2s2r_root", None))
@@ -558,21 +566,22 @@ class R2S2ROvenEnv(gym.Env):
         options: Optional[dict] = None,
     ):
         if self._worker_conns:
-            env_idx_set = None
-            idx_to_seed: dict[int, int] = {}
+            idx_list = None
             if isinstance(options, dict) and "env_idx" in options:
                 idx_raw = options["env_idx"]
                 idx_list = [int(i) for i in (idx_raw.tolist() if isinstance(idx_raw, torch.Tensor) else list(idx_raw))]
-                env_idx_set = set(idx_list)
-                if isinstance(seed, list):
-                    for k, gi in enumerate(idx_list):
-                        if k < len(seed):
-                            idx_to_seed[gi] = int(seed[k])
             for w_idx, ((start, end), conn) in enumerate(zip(self._worker_slices, self._worker_conns)):
-                if env_idx_set is not None:
-                    local_lanes = [gi - start for gi in range(start, end) if gi in env_idx_set]
+                if idx_list is not None:
+                    local_lanes: list[int] = []
+                    local_seeds: list[int | None] = []
+                    for k, gi in enumerate(idx_list):
+                        if start <= gi < end:
+                            local_lanes.append(gi - start)
+                            if isinstance(seed, list):
+                                s_k = seed[k] if k < len(seed) else None
+                                local_seeds.append(int(s_k) if s_k is not None else None)
                     if isinstance(seed, list):
-                        w_seed = [idx_to_seed[start + li] for li in local_lanes if (start + li) in idx_to_seed]
+                        w_seed: Any = local_seeds
                     elif isinstance(seed, int):
                         w_seed = int(seed) + start
                     else:
@@ -580,7 +589,7 @@ class R2S2ROvenEnv(gym.Env):
                     w_opts = {"env_idx": local_lanes}
                 else:
                     if isinstance(seed, list):
-                        w_seed = [int(s) for s in seed[start:end]]
+                        w_seed = [int(s) if s is not None else None for s in seed[start:end]]
                     elif isinstance(seed, int):
                         w_seed = int(seed) + start
                     else:
@@ -610,7 +619,7 @@ class R2S2ROvenEnv(gym.Env):
         lanes = list(range(self._num_envs)) if env_idx is None else [int(i) for i in env_idx]
         for k, lane_i in enumerate(lanes):
             lane_seed = None
-            if isinstance(seed, list) and k < len(seed):
+            if isinstance(seed, list) and k < len(seed) and seed[k] is not None:
                 lane_seed = int(seed[k])
             elif isinstance(seed, int):
                 lane_seed = int(seed) + lane_i
@@ -832,6 +841,7 @@ class R2S2ROvenEnv(gym.Env):
                     proc.join(timeout=5.0)
                     if proc.is_alive():
                         proc.terminate()
+                        proc.join(timeout=2.0)
                 except Exception:
                     pass
             self._worker_conns.clear()
