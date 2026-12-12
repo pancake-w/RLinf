@@ -94,6 +94,14 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
     def run_training(
         self, input_channel: Channel
     ) -> dict[str, dict[str, float] | dict]:
+        if bool(
+            self.cfg.algorithm.get("verify_logprob_in_first_epoch", False)
+        ) and not bool(self.cfg.algorithm.get("recompute_logprobs", False)):
+            raise ValueError(
+                "algorithm.verify_logprob_in_first_epoch=True with "
+                "algorithm.recompute_logprobs=False is not supported by the "
+                "pipeline actor worker (which bypasses the first-epoch accumulator)."
+            )
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
         if self.is_optimizer_offloaded:

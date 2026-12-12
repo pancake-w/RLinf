@@ -200,6 +200,7 @@ class _StubActor:
         step,
         export_deploy: bool = True,
         save_full_model_weights: bool | None = None,
+        publish_export_sentinel: bool = True,
     ):
         self.saved_checkpoints.append(
             (path, step, export_deploy, save_full_model_weights)
@@ -212,10 +213,14 @@ class _StubActor:
             deploy_dir = actor_dir / "deploy_gr00t"
             deploy_dir.mkdir(parents=True, exist_ok=True)
             (deploy_dir / "config.json").write_text('{"architectures": ["Gr00tN1d7"]}\n')
-            (deploy_dir / "model.safetensors.index.json").write_text(
-                '{"weight_map": {}}\n'
+            (deploy_dir / "model-00001-of-00001.safetensors").write_bytes(
+                f"STUB_SHARD_STEP_{int(step)}".encode()
             )
-            (deploy_dir / ".export_complete").write_text(
+            (deploy_dir / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"w": "model-00001-of-00001.safetensors"}}\n'
+            )
+            marker_name = ".export_complete" if publish_export_sentinel else ".export_staged"
+            (deploy_dir / marker_name).write_text(
                 json.dumps(
                     {"export_id": f"stub-export-{uuid.uuid4().hex}", "n_tensors": 1}
                 )
@@ -326,6 +331,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         resume_dir: Path | None = None,
         use_training_pipeline: bool = False,
         hold_after_save: bool = True,
+        async_eval_notify_on_save: bool = False,
         env_success_fn=None,
         env_fail_on_step: int | None = None,
         actor_metrics_fn=None,
@@ -353,6 +359,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
                     "max_update_clip_fraction": 0.20,
                     "zero_progress_block_steps": 50,
                     "hold_after_save_for_approval": hold_after_save,
+                    "async_eval_notify_on_save": async_eval_notify_on_save,
                     "approval_poll_interval_s": 0.02,
                     "logger": {
                         "log_path": str(tmp_path),
@@ -1783,7 +1790,11 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         actor.lr_scheduler = object()
         actor._strategy = _FakeStrategy()
         deploy_calls = []
-        actor._export_gr00t_deploy_checkpoint = lambda d: deploy_calls.append(str(d))
+        actor._export_gr00t_deploy_checkpoint = (
+            lambda d, sentinel_filename=".export_complete": deploy_calls.append(
+                (str(d), sentinel_filename)
+            )
+        )
 
         recorded_strategy_calls.clear()
         actor.save_checkpoint(
@@ -1799,7 +1810,1269 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         self.assertEqual(
             recorded_strategy_calls[-1], ("/tmp/global_step_50/actor", True)
         )
-        self.assertEqual(deploy_calls, ["/tmp/global_step_50/actor/deploy_gr00t"])
+        self.assertEqual(
+            deploy_calls,
+            [("/tmp/global_step_50/actor/deploy_gr00t", ".export_complete")],
+        )
+
+        actor.save_checkpoint(
+            "/tmp/global_step_100/actor", 100, publish_export_sentinel=False
+        )
+        self.assertEqual(
+            deploy_calls[-1],
+            ("/tmp/global_step_100/actor/deploy_gr00t", ".export_staged"),
+        )
+
+    def test_first_epoch_logprob_verification_matches_recompute_and_fails_before_step(self):
+        from contextlib import nullcontext
+        from omegaconf import OmegaConf
+        from rlinf.workers.actor.embodied_fsdp_actor_worker import (
+            EmbodiedFSDPActor,
+        )
+
+        # Build a tiny fake actor exercising BOTH recompute_prev_logprobs and
+        # _accumulate_first_epoch_logprob_gap + _finalize_first_epoch_logprob_check
+        # side-by-side on identical tensors including terminal padding & NaNs in masked-out slots.
+        B, C, D = 8, 4, 7
+        torch.manual_seed(123)
+        actor_lp_full = torch.randn(B, C, D, dtype=torch.float32)
+        rollout_lp_full = actor_lp_full.clone()
+        loss_mask_full = torch.ones(B, C, dtype=torch.bool)
+        loss_mask_full[0, 2:] = False
+        loss_mask_full[5, 1:] = False
+        # Inject large finite garbage into masked-OUT slots — must be ignored identically by both paths!
+        rollout_lp_full[0, 2:, :] = -1234.5
+        rollout_lp_full[5, 1:, :] = 999.0
+
+        def _make_actor(max_gap, *, recompute=False, verify_e0=True, is_fix=False, gbs=8):
+            a = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+            a.cfg = OmegaConf.create(
+                {
+                    "algorithm": {
+                        "loss_type": "actor_critic",
+                        "logprob_type": "chunk_level",
+                        "recompute_logprobs": recompute,
+                        "verify_logprob_in_first_epoch": verify_e0,
+                        "max_recompute_logprob_gap": max_gap,
+                        "importance_sampling_fix": is_fix,
+                        "update_epoch": 2,
+                    },
+                    "actor": {
+                        "seed": 42,
+                        "micro_batch_size": 4,
+                        "global_batch_size": gbs,
+                        "model": {
+                            "model_type": "gr00t_n1d7",
+                            "num_action_chunks": C,
+                            "action_dim": D,
+                        },
+                    },
+                }
+            )
+            a.device = torch.device("cpu")
+            a._world_size = 1
+            a._rank = 0
+            a.amp_context = nullcontext()
+            a.zero_grad_calls = 0
+            a._timer_metrics = {}
+            a._accelerator_type = None
+
+            class _Opt:
+                def zero_grad(self_opt):
+                    a.zero_grad_calls += 1
+
+            a.optimizer = _Opt()
+            return a
+
+        # 1) Exact match (0.0 gap) with masked-out NaNs: recompute vs first-epoch agree identically.
+        a_ref = _make_actor(0.0, recompute=True, verify_e0=False)
+        cursor = {"i": 0}
+
+        def _fake_model(forward_inputs=None, **_kw):
+            i0 = cursor["i"]
+            i1 = i0 + 4
+            cursor["i"] = i1
+            return {"logprobs": actor_lp_full[i0:i1]}
+
+        a_ref.model = _fake_model
+        a_ref.rollout_batch = {
+            "prev_logprobs": rollout_lp_full.clone(),
+            "loss_mask": loss_mask_full.clone(),
+            "forward_inputs": {"x": torch.zeros(B, 1)},
+        }
+        recompute_fn = getattr(
+            EmbodiedFSDPActor.recompute_prev_logprobs,
+            "__wrapped__",
+            EmbodiedFSDPActor.recompute_prev_logprobs,
+        )
+        # Unwrap nested Worker.timer / sync_func decorators if present
+        while hasattr(recompute_fn, "__wrapped__"):
+            recompute_fn = recompute_fn.__wrapped__
+        import rlinf.workers.actor.embodied_fsdp_actor_worker as actor_mod
+
+        with patch.object(actor_mod, "clear_memory", lambda: None):
+            ref_metrics = recompute_fn(a_ref, batch_size_per_rank=B)
+        self.assertEqual(ref_metrics["actor/rollout_train_logprob_gap"], 0.0)
+        self.assertEqual(ref_metrics["actor/rollout_train_joint_logprob_gap_max"], 0.0)
+
+        a_e0 = _make_actor(0.0, recompute=False, verify_e0=True)
+        acc = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        for s in (0, 4):
+            a_e0._accumulate_first_epoch_logprob_gap(
+                acc, actor_lp_full[s : s + 4], rollout_lp_full[s : s + 4], loss_mask_full[s : s + 4]
+            )
+        e0_metrics: dict[str, list[float]] = {}
+        a_e0._finalize_first_epoch_logprob_check(acc, e0_metrics)
+        self.assertEqual(e0_metrics["actor/rollout_train_logprob_gap"], [0.0])
+        self.assertEqual(e0_metrics["actor/rollout_train_joint_logprob_gap_max"], [0.0])
+        self.assertEqual(a_e0.zero_grad_calls, 0)
+
+        # 2) Non-zero injected mismatch on masked-IN slot: exact agreement with recompute AND
+        #    fails closed with optimizer.zero_grad() BEFORE optimizer_step when > max_gap!
+        rollout_lp_bad = rollout_lp_full.clone()
+        rollout_lp_bad[3, 1, 2] += 1.5e-3
+        a_ref2 = _make_actor(1.0, recompute=True, verify_e0=False)
+        cursor["i"] = 0
+        a_ref2.model = _fake_model
+        a_ref2.rollout_batch = {
+            "prev_logprobs": rollout_lp_bad.clone(),
+            "loss_mask": loss_mask_full.clone(),
+            "forward_inputs": {"x": torch.zeros(B, 1)},
+        }
+        with patch.object(actor_mod, "clear_memory", lambda: None):
+            ref_m2 = recompute_fn(a_ref2, batch_size_per_rank=B)
+
+        a_e0_ok = _make_actor(1.0, recompute=False, verify_e0=True)
+        acc2 = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        for s in (0, 4):
+            a_e0_ok._accumulate_first_epoch_logprob_gap(
+                acc2, actor_lp_full[s : s + 4], rollout_lp_bad[s : s + 4], loss_mask_full[s : s + 4]
+            )
+        e0_m2: dict[str, list[float]] = {}
+        a_e0_ok._finalize_first_epoch_logprob_check(acc2, e0_m2)
+        self.assertAlmostEqual(
+            e0_m2["actor/rollout_train_logprob_gap"][0],
+            ref_m2["actor/rollout_train_logprob_gap"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            e0_m2["actor/rollout_train_joint_logprob_gap_max"][0],
+            ref_m2["actor/rollout_train_joint_logprob_gap_max"],
+            places=6,
+        )
+
+        # Now enforce max_gap=0.0 -> must raise ValueError and zero_grad!
+        a_e0_fail = _make_actor(0.0, recompute=False, verify_e0=True)
+        acc3 = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        for s in (0, 4):
+            a_e0_fail._accumulate_first_epoch_logprob_gap(
+                acc3, actor_lp_full[s : s + 4], rollout_lp_bad[s : s + 4], loss_mask_full[s : s + 4]
+            )
+        with self.assertRaisesRegex(ValueError, "max_recompute_logprob_gap"):
+            a_e0_fail._finalize_first_epoch_logprob_check(acc3, {})
+        self.assertEqual(a_e0_fail.zero_grad_calls, 1)
+
+        # 3) Cancelling active errors (+1 and -1 -> joint_gap == 0.0, elem_gap == 1.0)
+        #    MUST fail closed inside full run_training() BEFORE optimizer_step()!
+        from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
+            PipelineEmbodiedFSDPActor,
+        )
+
+        rollout_lp_cancel = rollout_lp_full.clone()
+        rollout_lp_cancel[1, 0, 0] += 1.0
+        rollout_lp_cancel[1, 0, 1] -= 1.0
+        a_cancel = _make_actor(0.0, recompute=False, verify_e0=True)
+        a_cancel.is_weight_offloaded = False
+        a_cancel.is_optimizer_offloaded = False
+        a_cancel.enable_sft_co_train = False
+        a_cancel.gradient_accumulation = 2
+        a_cancel.critic_warmup_steps = 0
+        a_cancel.optimizer_steps = 0
+        a_cancel.loss_agg_func = lambda x, mask=None: x.mean()
+        a_cancel.before_micro_batch = lambda _m, is_last_micro_batch=False: nullcontext()
+        a_cancel.torch_platform = SimpleNamespace(empty_cache=lambda: None)
+
+        class _NoopScaler:
+            def scale(self, x):
+                return x
+
+        a_cancel.grad_scaler = _NoopScaler()
+        opt_step_calls = {"n": 0}
+        a_cancel.optimizer_step = lambda: (opt_step_calls.__setitem__("n", opt_step_calls["n"] + 1) or (0.0, [1e-7]))
+        a_cancel.lr_scheduler = SimpleNamespace(step=lambda: None)
+        a_cancel.cfg.algorithm.shuffle_rollout_batch = False
+        a_cancel.cfg.algorithm.reward_type = "chunk_level"
+        a_cancel.cfg.algorithm.adv_type = "gae"
+        a_cancel.cfg.algorithm.entropy_bonus = 0.0
+        a_cancel.cfg.algorithm.clip_ratio_low = 0.1
+        a_cancel.cfg.algorithm.clip_ratio_high = 0.2
+        a_cancel.cfg.env = OmegaConf.create({"train": {"max_episode_steps": 1200}})
+        a_cancel.cfg.runner = OmegaConf.create({"task_type": "embodied"})
+
+        exec_mask_full = torch.ones(B, C, D, dtype=torch.bool)
+        exec_mask_full[0, 2:, :] = False
+        exec_mask_full[5, 1:, :] = False
+
+        class _CancelModel:
+            def train(self):
+                pass
+
+            def __call__(self, forward_inputs=None, prev_logprobs=None, **_kw):
+                idx = forward_inputs["idx"].reshape(-1).long()
+                lp = actor_lp_full[idx].clone().requires_grad_(True)
+                em = exec_mask_full[idx]
+                return {
+                    "logprobs": lp,
+                    "prev_logprobs": prev_logprobs,
+                    "values": torch.zeros(idx.shape[0], C, requires_grad=True),
+                    "logprob_mask": em,
+                }
+
+        def _make_rollout_batch(prev_lp_flat: torch.Tensor) -> dict:
+            # run_training() passes rollout_batch through process_nested_dict_for_train,
+            # which expects (T=2, B_env=4, ...) and trims prev_values[:-1] from T+1=3 -> T=2.
+            return {
+                "prev_logprobs": prev_lp_flat.clone().reshape(2, 4, C, D),
+                "advantages": torch.ones(2, 4, C),
+                "returns": torch.zeros(2, 4, C),
+                "prev_values": torch.zeros(3, 4, C),
+                "loss_mask": loss_mask_full.clone().reshape(2, 4, C),
+                "forward_inputs": {"idx": torch.arange(B, dtype=torch.long).reshape(2, 4)},
+            }
+
+        a_cancel.model = _CancelModel()
+        a_cancel.rollout_batch = _make_rollout_batch(rollout_lp_cancel)
+        run_train_fn = EmbodiedFSDPActor.run_training
+        while hasattr(run_train_fn, "__wrapped__"):
+            run_train_fn = run_train_fn.__wrapped__
+        with (
+            patch.object(actor_mod, "clear_memory", lambda: None),
+            patch.object(torch.distributed, "get_world_size", lambda: 1),
+            patch.object(
+                actor_mod.Worker,
+                "torch_platform",
+                SimpleNamespace(current_device=lambda: torch.device("cpu")),
+            ),
+            patch.object(
+                actor_mod,
+                "policy_loss",
+                lambda **kw: (kw["logprobs"].sum() * 0.0, {"actor/policy_loss": 0.0}),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "elem_gap=1.0"):
+                run_train_fn(a_cancel)
+        self.assertEqual(opt_step_calls["n"], 0, "optimizer_step MUST NOT run on cancelling mismatch!")
+        self.assertGreaterEqual(a_cancel.zero_grad_calls, 2)
+
+        # Clean run_training() with matching logprobs + logprob_mask + REAL HuggingFace
+        # BatchFeature whose action batch size (3) != sft_micro_batch_size (16) and whose
+        # first key pixel_values has packed patch length (999) MUST report 2*2*3 = 12.0!
+        from transformers.feature_extraction_utils import BatchFeature
+
+        opt_step_calls["n"] = 0
+        a_cancel.rollout_batch = _make_rollout_batch(actor_lp_full)
+        a_cancel.enable_sft_co_train = True
+        a_cancel.sft_loss_weight = 0.1
+        a_cancel.cfg.actor.sft_micro_batch_size = 16
+        a_cancel.sft_iterator = iter(
+            [
+                BatchFeature(
+                    data={
+                        "inputs": {
+                            "pixel_values": torch.zeros(999, 14),
+                            "action": torch.zeros(3, 16, 7),
+                            "state": torch.zeros(3, 7),
+                        }
+                    }
+                )
+                for _ in range(16)
+            ]
+        )
+        orig_call = a_cancel.model.__call__
+
+        class _CleanSftModel:
+            def train(self):
+                pass
+
+            def __call__(self, forward_type=None, data=None, **kw):
+                if data is not None:
+                    return torch.tensor(0.05, requires_grad=True)
+                return orig_call(**kw)
+
+        a_cancel.model = _CleanSftModel()
+        with (
+            patch.object(actor_mod, "clear_memory", lambda: None),
+            patch.object(torch.distributed, "get_world_size", lambda: 1),
+            patch.object(
+                actor_mod.Worker,
+                "torch_platform",
+                SimpleNamespace(current_device=lambda: torch.device("cpu")),
+            ),
+            patch.object(actor_mod, "all_reduce_dict", lambda d, **_kw: d),
+            patch.object(
+                actor_mod,
+                "policy_loss",
+                lambda **kw: (kw["logprobs"].sum() * 0.0, {"actor/policy_loss": 0.0}),
+            ),
+        ):
+            ok_out = run_train_fn(a_cancel)
+        self.assertEqual(opt_step_calls["n"], 2)
+        self.assertEqual(ok_out["actor/rollout_train_logprob_gap"], 0.0)
+        self.assertEqual(ok_out["actor/rollout_train_joint_logprob_gap_max"], 0.0)
+        self.assertEqual(ok_out["actor/rollout_train_elem_logprob_gap_max"], 0.0)
+        self.assertEqual(ok_out["actor/ppo_chunks"], float(B))
+        self.assertEqual(ok_out["actor/opt_steps_in_update"], 2.0)
+        # 2 epochs * 2 micro-batches * 3 actual BatchFeature action rows = 12 consumed D0 windows
+        self.assertEqual(ok_out["actor/sft_consumed_windows"], 12.0)
+
+        # Zero verified active entries MUST fail closed!
+        a_zero_entries = _make_actor(0.0, recompute=False, verify_e0=True)
+        acc_zero = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        a_zero_entries._accumulate_first_epoch_logprob_gap(
+            acc_zero,
+            actor_lp_full[:4],
+            actor_lp_full[:4],
+            torch.zeros(4, C, dtype=torch.bool),
+        )
+        with self.assertRaisesRegex(ValueError, "verified_entries=0"):
+            a_zero_entries._finalize_first_epoch_logprob_check(acc_zero, {})
+        self.assertEqual(a_zero_entries.zero_grad_calls, 1)
+
+        # logprob_mask (executed-token mask) excludes zeroed unexecuted slots from mean denominator!
+        a_exec_denom = _make_actor(10.0, recompute=False, verify_e0=True)
+        acc_ed = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        lp_a = torch.zeros(2, 4, 2)
+        lp_b = torch.zeros(2, 4, 2)
+        lp_b[:, :2, :] = 1.0  # diff=1.0 on executed half (2*2*2=8 entries), 0.0 on unexecuted half
+        em_half = torch.zeros(2, 4, 2, dtype=torch.bool)
+        em_half[:, :2, :] = True
+        a_exec_denom._accumulate_first_epoch_logprob_gap(
+            acc_ed, lp_a, lp_b, torch.ones(2, 4, dtype=torch.bool), logprob_mask=em_half
+        )
+        m_ed: dict[str, list[float]] = {}
+        a_exec_denom._finalize_first_epoch_logprob_check(acc_ed, m_ed)
+        self.assertAlmostEqual(m_ed["actor/rollout_train_logprob_gap"][0], 1.0, places=6)
+
+        # 4) NaN on a masked-IN slot must fail closed even when max_gap is generous!
+        rollout_lp_nan = rollout_lp_full.clone()
+        rollout_lp_nan[2, 0, 0] = float("nan")
+        a_e0_nan = _make_actor(10.0, recompute=False, verify_e0=True)
+        acc_nan = {"abs_sum": None, "count": None, "joint_max": None, "elem_max": None, "nonfinite": None}
+        for s in (0, 4):
+            a_e0_nan._accumulate_first_epoch_logprob_gap(
+                acc_nan, actor_lp_full[s : s + 4], rollout_lp_nan[s : s + 4], loss_mask_full[s : s + 4]
+            )
+        with self.assertRaisesRegex(ValueError, "nonfinite=True"):
+            a_e0_nan._finalize_first_epoch_logprob_check(acc_nan, {})
+        self.assertEqual(a_e0_nan.zero_grad_calls, 1)
+
+        # 5) Reject incompatible importance_sampling_fix=True, rollout_size != batch_size_per_rank,
+        #    and pipeline actor worker (which bypasses the first-epoch accumulator).
+        for bad_actor in (
+            _make_actor(0.0, recompute=False, verify_e0=True, is_fix=True, gbs=8),
+            _make_actor(0.0, recompute=False, verify_e0=True, is_fix=False, gbs=4),
+        ):
+            bad_actor.is_weight_offloaded = False
+            bad_actor.is_optimizer_offloaded = False
+            bad_actor.model = SimpleNamespace(train=lambda: None)
+            bad_actor.rollout_batch = {
+                "prev_logprobs": rollout_lp_full.clone(),
+                "loss_mask": loss_mask_full.clone(),
+            }
+            bad_actor.cfg.algorithm.shuffle_rollout_batch = False
+            with self.assertRaises(ValueError):
+                run_train_fn(bad_actor)
+
+        pipe_actor = PipelineEmbodiedFSDPActor.__new__(PipelineEmbodiedFSDPActor)
+        pipe_actor.cfg = OmegaConf.create(
+            {"algorithm": {"recompute_logprobs": False, "verify_logprob_in_first_epoch": True}}
+        )
+        pipe_run_fn = PipelineEmbodiedFSDPActor.run_training
+        while hasattr(pipe_run_fn, "__wrapped__"):
+            pipe_run_fn = pipe_run_fn.__wrapped__
+        with self.assertRaisesRegex(ValueError, "pipeline actor"):
+            pipe_run_fn(pipe_actor, None)
+
+    def test_async_eval_hold_off_markers_recovery_and_late_abort(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            exp_name = "test_exp"
+            ckpts_root = tmp_path / exp_name / "checkpoints"
+
+            # Seed step 50 (approved) and run under hold_after_save=False through 110:
+            # - Step 100 writes ASYNC_EVAL_READY_step_100.json (NO blocking hold!)
+            # - Step 110 saves recovery while step 100 approval is still pending
+            # - Auto-selector with require_formal_approval_for_recovery=False selects 110
+            ckpt_50, eid_50 = _make_complete_ckpt(tmp_path, exp_name, 50)
+            _write_json(
+                tmp_path / "APPROVED_step_50.json",
+                {"step": 50, "export_id": eid_50, "gate_continue_pass": True, "astra_verdict": "GO"},
+            )
+            runner, env, actor, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpt_50,
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+                env_fail_on_step=112,
+            )
+            runner.init_workers()
+            with self.assertRaisesRegex(TimeoutError, "SAPIEN_SUBPROC_TIMEOUT"):
+                runner.run()
+            runner._finish_run()
+            self.assertEqual(runner.global_step, 112)
+            self.assertTrue((tmp_path / "ASYNC_EVAL_READY_step_100.json").is_file())
+            self.assertFalse((tmp_path / "AWAITING_APPROVAL_step_100.json").exists())
+            ready_100 = json.loads((tmp_path / "ASYNC_EVAL_READY_step_100.json").read_text())
+            self.assertEqual(ready_100["global_step"], 100)
+            self.assertEqual(ready_100["experiment_name"], exp_name)
+            self.assertIs(ready_100["async_non_blocking"], True)
+            eid_100 = ready_100["export_id"]
+
+            # Prior-run evidence MUST recognize a dir containing ONLY ASYNC_EVAL_READY_step_*.json!
+            from rlinf.utils.checkpoint import find_prior_run_evidence
+
+            with tempfile.TemporaryDirectory() as td_only_ready:
+                only_dir = Path(td_only_ready)
+                _write_json(only_dir / "ASYNC_EVAL_READY_step_100.json", ready_100)
+                ev = find_prior_run_evidence(only_dir / "missing_ckpts", out_dir=only_dir)
+                self.assertTrue(any("ASYNC_EVAL_READY_step_*.json" in item for item in ev), f"Missing ready evidence: {ev}")
+
+            # Crash-after-.export_complete before marker publication: resuming formal 100 MUST reconcile missing marker!
+            (tmp_path / "ASYNC_EVAL_READY_step_100.json").unlink()
+            runner_rec100, _, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_100",
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+                env_fail_on_step=100,
+            )
+            runner_rec100.init_workers()
+            with self.assertRaisesRegex(TimeoutError, "SAPIEN_SUBPROC_TIMEOUT"):
+                runner_rec100.run()
+            self.assertTrue((tmp_path / "ASYNC_EVAL_READY_step_100.json").is_file())
+            self.assertEqual(
+                json.loads((tmp_path / "ASYNC_EVAL_READY_step_100.json").read_text())["export_id"],
+                eid_100,
+            )
+
+            # Pending approval: hold-off selector picks 110 cleanly; hold-on selector falls back to 100.
+            sel_off, _, _ = select_latest_valid_checkpoint(
+                ckpts_root, save_interval=50, max_steps=200, out_dir=tmp_path,
+                require_formal_approval_for_recovery=False,
+            )
+            self.assertIsNotNone(sel_off)
+            self.assertEqual(sel_off.step, 110)
+            self.assertEqual(sel_off.kind, "recovery")
+
+            sel_on, _, _ = select_latest_valid_checkpoint(
+                ckpts_root, save_interval=50, max_steps=200, out_dir=tmp_path,
+                require_formal_approval_for_recovery=True,
+            )
+            self.assertIsNotNone(sel_on)
+            self.assertEqual(sel_on.step, 100)
+
+            # Replacing step 100 with a new export_id MUST invalidate stale child 110 even with hold-off.
+            _write_json(
+                ckpts_root / "global_step_100" / "actor" / "deploy_gr00t" / ".export_complete",
+                {"step": 100, "export_id": "replaced-eid-100"},
+            )
+            sel_stale, rej_stale, _ = select_latest_valid_checkpoint(
+                ckpts_root, save_interval=50, max_steps=200, out_dir=tmp_path,
+                require_formal_approval_for_recovery=False,
+            )
+            self.assertEqual(sel_stale.step, 100)
+            self.assertTrue(any(r.step == 110 and "stale parent_formal_export_id" in r.reason for r in rej_stale))
+
+            # An ABORT marker for superseded export A (eid_100) MUST NOT halt replacement export B (replaced-eid-100)!
+            _write_json(
+                tmp_path / "ABORT_step_100.json",
+                {"step": 100, "export_id": eid_100, "experiment_name": exp_name, "reason": "stale_verdict_for_A"},
+            )
+            runner_repl, env_repl, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_100",
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+                env_fail_on_step=101,
+            )
+            runner_repl.init_workers()
+            with self.assertRaisesRegex(TimeoutError, "SAPIEN_SUBPROC_TIMEOUT"):
+                runner_repl.run()
+            self.assertEqual(env_repl.interact_steps, [100], "Superseded ABORT for export A must NOT stop replacement B")
+            # Restore original eid_100
+            _write_json(
+                ckpts_root / "global_step_100" / "actor" / "deploy_gr00t" / ".export_complete",
+                {"step": 100, "export_id": eid_100},
+            )
+
+            # ABORT for a different experiment_name in a shared log dir MUST NOT halt test_exp!
+            _write_json(
+                tmp_path / "ABORT_step_100.json",
+                {"step": 100, "export_id": eid_100, "experiment_name": "other_exp", "reason": "other_run"},
+            )
+            sel_other, _, _ = select_latest_valid_checkpoint(
+                ckpts_root, save_interval=50, max_steps=200, out_dir=tmp_path,
+                require_formal_approval_for_recovery=False,
+            )
+            self.assertEqual(sel_other.step, 110)
+
+            # Matching late ABORT_step_100.json for active eid_100:
+            # 1) Selector rejects 110 even with hold-off
+            # 2) Resuming 100 runs zero rollouts
+            # 3) Explicit cross-tree resume from aborted source into a CLEAN destination ALSO halts!
+            _write_json(
+                tmp_path / "ABORT_step_100.json",
+                {"step": 100, "export_id": eid_100, "experiment_name": exp_name, "reason": "late_async_n200_below_floor"},
+            )
+            sel_aborted, rej_aborted, _ = select_latest_valid_checkpoint(
+                ckpts_root, save_interval=50, max_steps=200, out_dir=tmp_path,
+                require_formal_approval_for_recovery=False,
+            )
+            self.assertEqual(sel_aborted.step, 100)
+            self.assertTrue(any(r.step == 110 and "abort marker" in r.reason for r in rej_aborted))
+
+            runner_abort, env_abort, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_100",
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+            )
+            runner_abort.init_workers()
+            runner_abort.run()
+            self.assertEqual(env_abort.interact_steps, [], "Late ABORT_step_100 must prevent any resumed steps")
+
+            with tempfile.TemporaryDirectory() as td_clean_dest:
+                dest_dir = Path(td_clean_dest)
+                runner_xtree, env_xtree, _, _ = self._build_runner(
+                    dest_dir,
+                    max_epochs=200,
+                    save_interval=50,
+                    recovery_save_interval=10,
+                    resume_dir=ckpts_root / "global_step_100",
+                    hold_after_save=False,
+                    async_eval_notify_on_save=True,
+                )
+                runner_xtree.init_workers()
+                runner_xtree.run()
+                self.assertEqual(env_xtree.interact_steps, [], "Cross-tree resume from aborted source must halt")
+            (tmp_path / "ABORT_step_100.json").unlink()
+
+            # Late ABORT arriving mid-update on step 120 MUST halt BEFORE saving/pruning step 120!
+            def _inject_abort_on_119(step_idx: int):
+                if step_idx == 119:
+                    _write_json(
+                        tmp_path / "ABORT_step_100.json",
+                        {"step": 100, "export_id": eid_100, "experiment_name": exp_name, "reason": "late_mid_update"},
+                    )
+                return {}
+
+            runner_mid_abort, _, actor_mid_abort, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_110",
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+                actor_metrics_fn=_inject_abort_on_119,
+            )
+            runner_mid_abort.init_workers()
+            runner_mid_abort.run()
+            self.assertEqual(runner_mid_abort.global_step, 120)
+            self.assertEqual(actor_mid_abort.saved_checkpoints, [], "Late mid-update ABORT must halt BEFORE saving step 120")
+            self.assertTrue((ckpts_root / "global_step_110").is_dir(), "Step 110 must NOT be pruned when late ABORT halts step 120")
+            (tmp_path / "ABORT_step_100.json").unlink()
+
+            # Ordinary RLinf run (hold=False, async_notify=False) ignores F4R ABORT markers completely!
+            _write_json(
+                tmp_path / "ABORT_step_100.json",
+                {"step": 100, "export_id": eid_100, "experiment_name": exp_name, "reason": "ignored_when_protocol_off"},
+            )
+            runner_plain, env_plain, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_100",
+                hold_after_save=False,
+                async_eval_notify_on_save=False,
+                env_fail_on_step=101,
+            )
+            runner_plain.init_workers()
+            with self.assertRaisesRegex(TimeoutError, "SAPIEN_SUBPROC_TIMEOUT"):
+                runner_plain.run()
+            self.assertEqual(env_plain.interact_steps, [100])
+            (tmp_path / "ABORT_step_100.json").unlink()
+
+            # Step 200 under hold_after_save=False + async_notify=True writes AWAITING_FINAL_AUDIT_step_200.json,
+            # AND resuming step 200 after a missing marker reconciles AWAITING_FINAL_AUDIT_step_200.json!
+            ckpt_150, eid_150 = _make_complete_ckpt(tmp_path, exp_name, 150)
+            ckpt_190 = _make_recovery_ckpt(tmp_path, exp_name, 190, parent_formal_step=150, parent_formal_export_id=eid_150)
+            runner_200, _, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpt_190,
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+            )
+            runner_200.init_workers()
+            runner_200.run()
+            self.assertEqual(runner_200.global_step, 200)
+            self.assertTrue((tmp_path / "AWAITING_FINAL_AUDIT_step_200.json").is_file())
+            final_meta = json.loads((tmp_path / "AWAITING_FINAL_AUDIT_step_200.json").read_text())
+            self.assertEqual(final_meta["global_step"], 200)
+            self.assertIs(final_meta["async_non_blocking"], True)
+
+            # Delete final marker and resume completed step 200 (0 loop iterations left) -> MUST recreate marker!
+            (tmp_path / "AWAITING_FINAL_AUDIT_step_200.json").unlink()
+            runner_200_rec, env_200_rec, _, _ = self._build_runner(
+                tmp_path,
+                max_epochs=200,
+                save_interval=50,
+                recovery_save_interval=10,
+                resume_dir=ckpts_root / "global_step_200",
+                hold_after_save=False,
+                async_eval_notify_on_save=True,
+            )
+            runner_200_rec.init_workers()
+            runner_200_rec.run()
+            self.assertEqual(env_200_rec.interact_steps, [])
+            self.assertTrue((tmp_path / "AWAITING_FINAL_AUDIT_step_200.json").is_file())
+            self.assertEqual(
+                json.loads((tmp_path / "AWAITING_FINAL_AUDIT_step_200.json").read_text())["export_id"],
+                final_meta["export_id"],
+            )
+
+    def test_sft_raw_frame_cache_build_parity_and_fail_closed(self):
+        import cv2
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from gr00t.data.embodiment_tags import EmbodimentTag
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
+            LeRobotGr00tAuxSftDataset,
+            build_gr00t_sft_raw_frame_cache,
+        )
+
+        class _PassthroughProcessor:
+            def train(self):
+                return self
+
+            def __call__(self, items):
+                step_data = items[0]["content"]
+                return {
+                    "image": step_data.images["image"][0],
+                    "wrist_image": step_data.images["wrist_image"][0],
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "d0"
+            cache_dir = Path(td) / "cache"
+            (root / "meta").mkdir(parents=True)
+            (root / "data" / "chunk-000").mkdir(parents=True)
+            (root / "videos" / "chunk-000" / "observation.images.image").mkdir(parents=True)
+            (root / "videos" / "chunk-000" / "observation.images.wrist_image").mkdir(parents=True)
+
+            ep_lines = []
+            for ep_idx in (0, 1):
+                n = 20
+                tbl = pa.table(
+                    {
+                        "observation.state": [[float(ep_idx + t)] * 7 for t in range(n)],
+                        "action": [[float(t)] * 7 for t in range(n)],
+                    }
+                )
+                pq.write_table(tbl, root / "data" / "chunk-000" / f"episode_{ep_idx:06d}.parquet")
+                for cam_dir, offset in (("observation.images.image", 0), ("observation.images.wrist_image", 50)):
+                    vpath = root / "videos" / "chunk-000" / cam_dir / f"episode_{ep_idx:06d}.mp4"
+                    vw = cv2.VideoWriter(str(vpath), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (32, 24))
+                    for t in range(n):
+                        frame = np.full((24, 32, 3), (ep_idx * 40 + t * 5 + offset) % 256, dtype=np.uint8)
+                        vw.write(frame)
+                    vw.release()
+                ep_lines.append(json.dumps({"episode_index": ep_idx, "length": n}))
+            (root / "meta" / "episodes.jsonl").write_text("\n".join(ep_lines) + "\n")
+
+            manifest = build_gr00t_sft_raw_frame_cache(root, cache_dir, parity_checks=20)
+            self.assertEqual(manifest["num_episodes"], 2)
+            self.assertEqual(manifest["max_abs_diff"], 0)
+
+            ds_mp4 = LeRobotGr00tAuxSftDataset(
+                root, processor=_PassthroughProcessor(), embodiment_tag=EmbodimentTag("libero_sim"), action_horizon=4
+            )
+            ds_raw = LeRobotGr00tAuxSftDataset(
+                root, processor=_PassthroughProcessor(), embodiment_tag=EmbodimentTag("libero_sim"), action_horizon=4,
+                raw_frame_cache_dir=cache_dir,
+            )
+            self.assertEqual(len(ds_mp4), len(ds_raw))
+            for idx in (0, 5, 17, len(ds_raw) - 1):
+                a, b = ds_mp4[idx], ds_raw[idx]
+                self.assertTrue(b["image"].flags.writeable)
+                self.assertTrue(b["wrist_image"].flags.writeable)
+                self.assertEqual(int(np.max(np.abs(a["image"].astype(np.int16) - b["image"].astype(np.int16)))), 0)
+                self.assertEqual(int(np.max(np.abs(a["wrist_image"].astype(np.int16) - b["wrist_image"].astype(np.int16)))), 0)
+
+            # Refuse rebuilding into an existing/active cache directory!
+            with self.assertRaises(FileExistsError):
+                build_gr00t_sft_raw_frame_cache(root, cache_dir, parity_checks=4)
+
+            # Fail closed on a single-pixel payload flip (preserving shape, length & source MP4)!
+            npy0 = cache_dir / "ep_000000_image.npy"
+            orig_npy_bytes = npy0.read_bytes()
+            arr_tamper = np.load(str(npy0))
+            arr_tamper[0, 0, 0, 0] = (int(arr_tamper[0, 0, 0, 0]) + 17) % 256
+            np.save(str(npy0), arr_tamper)
+            with self.assertRaisesRegex(RuntimeError, "payload SHA256 mismatch"):
+                LeRobotGr00tAuxSftDataset(
+                    root, processor=_PassthroughProcessor(), embodiment_tag=EmbodimentTag("libero_sim"), action_horizon=4,
+                    raw_frame_cache_dir=cache_dir,
+                )
+            npy0.write_bytes(orig_npy_bytes)
+
+            # Fail closed on mutated source MP4 SHA256
+            v0 = root / "videos" / "chunk-000" / "observation.images.image" / "episode_000000.mp4"
+            orig_bytes = v0.read_bytes()
+            v0.write_bytes(orig_bytes[:-1] + bytes([orig_bytes[-1] ^ 0xFF]))
+            with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
+                LeRobotGr00tAuxSftDataset(
+                    root, processor=_PassthroughProcessor(), embodiment_tag=EmbodimentTag("libero_sim"), action_horizon=4,
+                    raw_frame_cache_dir=cache_dir,
+                )
+            v0.write_bytes(orig_bytes)
+
+            # Fail closed on truncated .npy cache file
+            npy0.write_bytes(orig_npy_bytes[:-10])
+            with self.assertRaises(Exception):
+                LeRobotGr00tAuxSftDataset(
+                    root, processor=_PassthroughProcessor(), embodiment_tag=EmbodimentTag("libero_sim"), action_horizon=4,
+                    raw_frame_cache_dir=cache_dir,
+                )
+
+    def test_compact_blank_intermediate_obs_zero_allocation(self):
+        import numpy as np
+        from rlinf.envs.sim.maniskill.r2s2r_oven_env import _concat_obs_np
+
+        parts = [
+            {"_blank": True, "states": np.zeros((4, 7), dtype=np.float32), "task_descriptions": ["p"] * 4},
+            {"_blank": True, "states": np.ones((4, 7), dtype=np.float32), "task_descriptions": ["p"] * 4},
+        ]
+        out = _concat_obs_np(parts)
+        self.assertEqual(tuple(out["main_images"].shape), (8, 480, 640, 3))
+        self.assertEqual(tuple(out["wrist_images"].shape), (8, 480, 640, 3))
+        self.assertEqual(out["main_images"].dtype, torch.uint8)
+        self.assertEqual(out["main_images"].untyped_storage().nbytes(), 1)
+        self.assertEqual(int(out["main_images"].sum().item()), 0)
+        self.assertEqual(tuple(out["states"].shape), (8, 7))
+
+    def test_abort_during_recovery_save_ancestor_tracking_and_ordinary_scope(self):
+        """Regression tests for Astra Round-2 Findings 1 & 2 and ordinary-run scope isolation."""
+        import json
+        import logging
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import torch.distributed.checkpoint as dcp
+        from omegaconf import OmegaConf
+        from rlinf.runners.embodied_runner import EmbodiedRunner
+        from rlinf.utils.checkpoint import (
+            find_matching_abort_marker,
+            inspect_checkpoint_dir,
+        )
+
+        def _write_dcp(actor_dir: Path) -> None:
+            dcp_dir = actor_dir / "dcp_checkpoint"
+            dcp_dir.mkdir(parents=True, exist_ok=True)
+            dcp.save({"w": torch.zeros(4)}, checkpoint_id=str(dcp_dir))
+
+        def _write_formal(
+            ckpts_root: Path,
+            step: int,
+            export_id: str,
+            *,
+            parent_step: int = 0,
+            parent_eid: str | None = None,
+        ) -> Path:
+            ckpt = ckpts_root / f"global_step_{step}"
+            actor = ckpt / "actor"
+            deploy = actor / "deploy_gr00t"
+            deploy.mkdir(parents=True, exist_ok=True)
+            _write_dcp(actor)
+            (deploy / "config.json").write_text('{"ok": true}\n')
+            (deploy / "model.safetensors.index.json").write_text('{"weight_map": {}}\n')
+            meta = {"step": step, "export_id": export_id}
+            if parent_step > 0:
+                meta["parent_formal_step"] = parent_step
+                meta["parent_formal_export_id"] = parent_eid
+            (deploy / ".export_complete").write_text(json.dumps(meta))
+            return ckpt
+
+        def _write_recovery(ckpts_root: Path, step: int, parent_step: int, parent_eid: str) -> Path:
+            ckpt = ckpts_root / f"global_step_{step}"
+            actor = ckpt / "actor"
+            actor.mkdir(parents=True, exist_ok=True)
+            _write_dcp(actor)
+            (actor / ".recovery_complete").write_text(
+                json.dumps(
+                    {
+                        "step": step,
+                        "recovery_only": True,
+                        "parent_formal_step": parent_step,
+                        "parent_formal_export_id": parent_eid,
+                        "guard_state": {
+                            "block_updates": 0,
+                            "block_completions": 0.0,
+                            "block_successes": 0.0,
+                        },
+                    }
+                )
+            )
+            return ckpt
+
+        class _DoneHandle:
+            def wait(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1a) ABORT arriving INSIDE blocking step-120 recovery DCP save MUST block
+            #     publication of .recovery_complete AND retain prior global_step_110!
+            run1 = root / "run_mid_save"
+            ckpts1 = run1 / "exp1" / "checkpoints"
+            _write_formal(ckpts1, 100, "exp_100_A")
+            rec110 = _write_recovery(ckpts1, 110, 100, "exp_100_A")
+
+            r1 = EmbodiedRunner.__new__(EmbodiedRunner)
+            r1.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": True,
+                        "logger": {"log_path": str(run1), "experiment_name": "exp1"},
+                    }
+                }
+            )
+            r1.max_steps = 200
+            r1.global_step = 120
+            r1.logger = logging.getLogger("test_r2_f1a")
+
+            class _InjectAbortActor:
+                def save_checkpoint(self, actor_dir_str, step_num, **_kw):
+                    _write_dcp(Path(actor_dir_str))
+                    (run1 / "ABORT_step_100.json").write_text(
+                        json.dumps({"step": 100, "export_id": "exp_100_A", "experiment_name": "exp1"})
+                    )
+                    return _DoneHandle()
+
+            r1.actor = _InjectAbortActor()
+            self.assertFalse(r1._maybe_checkpoint())
+            self.assertFalse((ckpts1 / "global_step_120" / "actor" / ".recovery_complete").exists())
+            self.assertTrue((rec110 / "actor" / ".recovery_complete").is_file())
+
+            # 1c) ABORT arriving right AFTER .recovery_complete publication and BEFORE pruning
+            #     MUST return False and RETAIN prior global_step_110!
+            run1c = root / "run_post_pub_abort"
+            ckpts1c = run1c / "exp1c" / "checkpoints"
+            _write_formal(ckpts1c, 100, "exp_100_A")
+            rec110_c = _write_recovery(ckpts1c, 110, 100, "exp_100_A")
+            r1c = EmbodiedRunner.__new__(EmbodiedRunner)
+            r1c.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": True,
+                        "logger": {"log_path": str(run1c), "experiment_name": "exp1c"},
+                    }
+                }
+            )
+            r1c.max_steps = 200
+            r1c.global_step = 120
+            r1c.logger = logging.getLogger("test_r3_f1c")
+            r1c.actor = SimpleNamespace(
+                save_checkpoint=lambda d, s, **_kw: (_write_dcp(Path(d)), _DoneHandle())[1]
+            )
+            _real_replace = os.replace
+
+            def _replace_then_abort(src, dst):
+                _real_replace(src, dst)
+                if str(dst).endswith(".recovery_complete"):
+                    (run1c / "ABORT_step_100.json").write_text(
+                        json.dumps({"step": 100, "export_id": "exp_100_A", "experiment_name": "exp1c"})
+                    )
+
+            with patch.object(os, "replace", side_effect=_replace_then_abort):
+                self.assertFalse(r1c._maybe_checkpoint())
+            self.assertTrue((rec110_c / "actor" / ".recovery_complete").is_file())
+
+            # 1d) Scheduled formal WRITER path: with 100:A in loaded lineage and dest 100
+            #     replaced by 100:B, saving step 150 MUST fail closed BEFORE exposing sentinel
+            #     (never writing parent_formal_export_id=null); and clean step 150 stamps
+            #     exact parent_formal_export_id + shard_sha256s, so restarting after 100->B
+            #     rejects what the writer actually produced!
+            run1d = root / "run_writer_lineage"
+            ckpts1d = run1d / "exp1d" / "checkpoints"
+            c100_a = _write_formal(ckpts1d, 100, "exp_100_A")
+            r1d = EmbodiedRunner.__new__(EmbodiedRunner)
+            r1d.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": True,
+                        "logger": {"log_path": str(run1d), "experiment_name": "exp1d"},
+                    }
+                }
+            )
+            r1d.max_steps = 200
+            r1d.global_step = 150
+            r1d._active_formal_lineage = {100: (str(c100_a.resolve()), "exp_100_A")}
+            r1d.logger = logging.getLogger("test_r3_f1d")
+
+            def _stub_formal_save(actor_dir_str, step_num, publish_export_sentinel=True, **_kw):
+                ad = Path(actor_dir_str)
+                dep = ad / "deploy_gr00t"
+                dep.mkdir(parents=True, exist_ok=True)
+                _write_dcp(ad)
+                (dep / "config.json").write_text('{"ok": true}\n')
+                (dep / "model-00001-of-00001.safetensors").write_bytes(b"STEP150_WEIGHTS")
+                (dep / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}})
+                )
+                marker_name = ".export_complete" if publish_export_sentinel else ".export_staged"
+                (dep / marker_name).write_text(
+                    json.dumps({"step": int(step_num), "export_id": "exp_150_real"})
+                )
+                return _DoneHandle()
+
+            r1d.actor = SimpleNamespace(save_checkpoint=_stub_formal_save)
+            # Injected failure during digest computation MUST NEVER expose .export_complete!
+            with patch.object(
+                EmbodiedRunner,
+                "_compute_deploy_artifact_digests",
+                side_effect=RuntimeError("simulated digest crash"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated digest crash"):
+                    r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
+            )
+            self.assertFalse(
+                inspect_checkpoint_dir(
+                    ckpts1d / "global_step_150",
+                    save_interval=50,
+                    max_steps=200,
+                    out_dir=run1d,
+                    checkpoints_root=ckpts1d,
+                ).valid
+            )
+            # Empty weight_map MUST fail closed in _compute_deploy_artifact_digests!
+            def _stub_empty_wm_save(actor_dir_str, step_num, publish_export_sentinel=True, **_kw):
+                ad = Path(actor_dir_str)
+                dep = ad / "deploy_gr00t"
+                dep.mkdir(parents=True, exist_ok=True)
+                _write_dcp(ad)
+                (dep / "config.json").write_text('{"ok": true}\n')
+                (dep / "model.safetensors.index.json").write_text('{"weight_map": {}}\n')
+                marker_name = ".export_complete" if publish_export_sentinel else ".export_staged"
+                (dep / marker_name).write_text(json.dumps({"step": int(step_num), "export_id": "exp_empty"}))
+                return _DoneHandle()
+
+            r1d.actor = SimpleNamespace(save_checkpoint=_stub_empty_wm_save)
+            with self.assertRaisesRegex(RuntimeError, "empty weight_map"):
+                r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
+            )
+            # Metadata-only non-.safetensors shard ref ({"w": "config.json"}) MUST fail closed!
+            def _stub_cfg_shard_save(actor_dir_str, step_num, publish_export_sentinel=True, **_kw):
+                ad = Path(actor_dir_str)
+                dep = ad / "deploy_gr00t"
+                dep.mkdir(parents=True, exist_ok=True)
+                _write_dcp(ad)
+                (dep / "config.json").write_text('{"ok": true}\n')
+                (dep / "model.safetensors.index.json").write_text('{"weight_map": {"w": "config.json"}}\n')
+                marker_name = ".export_complete" if publish_export_sentinel else ".export_staged"
+                (dep / marker_name).write_text(json.dumps({"step": int(step_num), "export_id": "exp_cfg"}))
+                return _DoneHandle()
+
+            r1d.actor = SimpleNamespace(save_checkpoint=_stub_cfg_shard_save)
+            with self.assertRaisesRegex(RuntimeError, "non-.safetensors"):
+                r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
+            )
+            # ABORT arriving DURING hashing (while hashing succeeds!) MUST block publication!
+            r1d.actor = SimpleNamespace(save_checkpoint=_stub_formal_save)
+            _real_compute_digests = EmbodiedRunner._compute_deploy_artifact_digests
+
+            def _hash_then_abort(dep_dir):
+                res = _real_compute_digests(dep_dir)
+                (run1d / "ABORT_step_100.json").write_text(
+                    json.dumps({"step": 100, "export_id": "exp_100_A", "experiment_name": "exp1d"})
+                )
+                return res
+
+            with patch.object(
+                EmbodiedRunner,
+                "_compute_deploy_artifact_digests",
+                side_effect=_hash_then_abort,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "aborted formal step|Active abort marker"):
+                    r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
+            )
+            (run1d / "ABORT_step_100.json").unlink()
+
+            # Clean writer run with 100:A intact -> publishes step 150 bound to 100:A + shard SHA256
+            r1d.actor = SimpleNamespace(save_checkpoint=_stub_formal_save)
+            r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_staged").exists()
+            )
+            sent150 = json.loads(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").read_text()
+            )
+            self.assertEqual(sent150["parent_formal_step"], 100)
+            self.assertEqual(sent150["parent_formal_export_id"], "exp_100_A")
+            self.assertIn("model-00001-of-00001.safetensors", sent150["shard_sha256s"])
+            # Now replace 100 with B -> writer MUST fail closed before exposing a new 150 sentinel,
+            # AND fresh inspection of the previously written 150 MUST reject it!
+            _write_formal(ckpts1d, 100, "exp_100_B")
+            insp_written_150 = inspect_checkpoint_dir(
+                ckpts1d / "global_step_150",
+                save_interval=50,
+                max_steps=200,
+                out_dir=run1d,
+                checkpoints_root=ckpts1d,
+            )
+            self.assertFalse(insp_written_150.valid)
+            # Clear step 150 and attempt fresh _save_checkpoint with mismatched lineage 100:A vs dest 100:B
+            import shutil
+            shutil.rmtree(ckpts1d / "global_step_150")
+            with self.assertRaisesRegex(RuntimeError, "changed or became invalid|mismatched"):
+                r1d._save_checkpoint()
+            self.assertFalse(
+                (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
+            )
+
+            # 1e) Standards check: ordinary non-GR00T DCP-only run (hold=False, async_notify=False)
+            #     MUST succeed across TWO consecutive scheduled saves (step 50 and step 100)!
+            run1e = root / "run_ordinary_dcp_only"
+            r1e = EmbodiedRunner.__new__(EmbodiedRunner)
+            r1e.cfg = OmegaConf.create(
+                {
+                    "actor": {"model": {"model_type": "openvla"}},
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": False,
+                        "logger": {"log_path": str(run1e), "experiment_name": "ord_dcp"},
+                    },
+                }
+            )
+            r1e.max_steps = 200
+            r1e.logger = logging.getLogger("test_r4_ord_dcp")
+            dcp_saved_steps = []
+
+            def _dcp_only_save(actor_dir_str, step_num):
+                dcp_saved_steps.append(int(step_num))
+                _write_dcp(Path(actor_dir_str))
+                return _DoneHandle()
+
+            r1e.actor = SimpleNamespace(save_checkpoint=_dcp_only_save)
+            r1e.global_step = 50
+            r1e._save_checkpoint()
+            r1e.global_step = 100
+            r1e._save_checkpoint()
+            self.assertEqual(dcp_saved_steps, [50, 100])
+
+            # 1b) Under hold_after_save=True, superseded ABORT for 100:A MUST NOT block
+            #     recovery save at step 110 after approved replacement 100:B!
+            run1b = root / "run_hold_superseded"
+            ckpts1b = run1b / "exp1b" / "checkpoints"
+            _write_formal(ckpts1b, 100, "exp_100_B")
+            (run1b / "ABORT_step_100.json").write_text(
+                json.dumps({"step": 100, "export_id": "exp_100_A", "experiment_name": "exp1b"})
+            )
+            (run1b / "APPROVED_step_100.json").write_text(
+                json.dumps(
+                    {
+                        "step": 100,
+                        "export_id": "exp_100_B",
+                        "gate_continue_pass": True,
+                        "astra_verdict": "GO",
+                    }
+                )
+            )
+            r1b = EmbodiedRunner.__new__(EmbodiedRunner)
+            r1b.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": True,
+                        "async_eval_notify_on_save": False,
+                        "logger": {"log_path": str(run1b), "experiment_name": "exp1b"},
+                    }
+                }
+            )
+            r1b.max_steps = 200
+            r1b.global_step = 110
+            r1b.logger = logging.getLogger("test_r2_f1b")
+            r1b.actor = SimpleNamespace(
+                save_checkpoint=lambda d, s, **_kw: (_write_dcp(Path(d)), _DoneHandle())[1]
+            )
+            self.assertTrue(r1b._maybe_checkpoint())
+            self.assertTrue((ckpts1b / "global_step_110" / "actor" / ".recovery_complete").is_file())
+
+            # 2a) Cross-tree step-70 recovery with mirrored destination step-50 STILL catches
+            #     late source ABORT_step_50.json!
+            src_out = root / "src_run"
+            dest_out = root / "dest_run"
+            src_ckpts = src_out / "src_exp" / "checkpoints"
+            dest_ckpts = dest_out / "dest_exp" / "checkpoints"
+            _write_formal(src_ckpts, 50, "exp_50_A")
+            src_rec70 = _write_recovery(src_ckpts, 70, 50, "exp_50_A")
+            _write_formal(dest_ckpts, 50, "exp_50_A")
+
+            r2a = EmbodiedRunner.__new__(EmbodiedRunner)
+            r2a.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "val_check_interval": -1,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": True,
+                        "logger": {"log_path": str(dest_out), "experiment_name": "dest_exp"},
+                    }
+                }
+            )
+            r2a.max_steps = 200
+            r2a.global_step = 70
+            r2a._resumed_from_dir = str(src_rec70)
+            r2a._active_formal_lineage = {}
+            r2a.logger = logging.getLogger("test_r2_f2a")
+            self.assertTrue(r2a._reconcile_resume_hold_and_pause())
+            # Now late source ABORT arrives in src_out!
+            (src_out / "ABORT_step_50.json").write_text(
+                json.dumps({"step": 50, "export_id": "exp_50_A", "experiment_name": "src_exp"})
+            )
+            matched_src = r2a._find_active_abort_marker(75)
+            self.assertIsNotNone(matched_src)
+            self.assertEqual(matched_src.resolve(), (src_out / "ABORT_step_50.json").resolve())
+
+            # 2b) Shared log_root across src_exp and dest_exp checks BOTH experiment names.
+            shared_out = root / "shared_log_root"
+            shared_src_ckpts = shared_out / "src_exp" / "checkpoints"
+            shared_src_ckpts.mkdir(parents=True, exist_ok=True)
+            (shared_out / "ABORT_step_50.json").write_text(
+                json.dumps({"step": 50, "export_id": "exp_50_A", "experiment_name": "src_exp"})
+            )
+            self.assertIsNotNone(
+                find_matching_abort_marker(
+                    50,
+                    out_dir=shared_out,
+                    checkpoints_root=shared_src_ckpts,
+                    expected_export_id="exp_50_A",
+                    expected_experiment_name="dest_exp",
+                )
+            )
+
+            # 2c) Scheduled step 150 bound to parent 100:A is REJECTED after 100 replaced by B,
+            #     and in-process _find_active_abort_marker still finds ABORT against 100:A!
+            run2c = root / "run_stale_150"
+            ckpts2c = run2c / "exp2c" / "checkpoints"
+            _write_formal(ckpts2c, 100, "exp_100_B")
+            ckpt150 = _write_formal(
+                ckpts2c, 150, "exp_150_from_A", parent_step=100, parent_eid="exp_100_A"
+            )
+            insp150 = inspect_checkpoint_dir(
+                ckpt150,
+                save_interval=50,
+                max_steps=200,
+                out_dir=run2c,
+                checkpoints_root=ckpts2c,
+            )
+            self.assertFalse(insp150.valid)
+            self.assertIn("stale parent_formal_export_id", insp150.reason)
+            (run2c / "ABORT_step_100.json").write_text(
+                json.dumps({"step": 100, "export_id": "exp_100_A", "experiment_name": "exp2c"})
+            )
+            r2c = EmbodiedRunner.__new__(EmbodiedRunner)
+            r2c.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": True,
+                        "logger": {"log_path": str(run2c), "experiment_name": "exp2c"},
+                    }
+                }
+            )
+            r2c.max_steps = 200
+            r2c.global_step = 155
+            r2c.logger = logging.getLogger("test_r2_f2c")
+            self.assertIsNotNone(r2c._find_active_abort_marker(155))
+
+            # 2d) Ordinary RLinf run (both hold=False and async_notify=False) ignores ABORT markers.
+            run2d = root / "run_ordinary"
+            ckpts2d = run2d / "exp2d" / "checkpoints"
+            _write_formal(ckpts2d, 50, "exp_50_ord")
+            rec60 = _write_recovery(ckpts2d, 60, 50, "exp_50_ord")
+            (run2d / "ABORT_step_50.json").write_text(
+                json.dumps({"step": 50, "export_id": "exp_50_ord", "experiment_name": "exp2d"})
+            )
+            r2d = EmbodiedRunner.__new__(EmbodiedRunner)
+            r2d.cfg = OmegaConf.create(
+                {
+                    "runner": {
+                        "max_epochs": 200,
+                        "save_interval": 50,
+                        "recovery_save_interval": 10,
+                        "hold_after_save_for_approval": False,
+                        "async_eval_notify_on_save": False,
+                        "logger": {"log_path": str(run2d), "experiment_name": "exp2d"},
+                    }
+                }
+            )
+            r2d.max_steps = 200
+            r2d.global_step = 60
+            r2d._resumed_from_dir = str(rec60)
+            r2d.logger = logging.getLogger("test_r2_f2d")
+            self.assertTrue(r2d._reconcile_resume_hold_and_pause())
 
 
 if __name__ == "__main__":

@@ -209,7 +209,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.offload_param_and_grad()
             self.offload_optimizer()
 
-    def _export_gr00t_deploy_checkpoint(self, deploy_dir) -> None:
+    def _export_gr00t_deploy_checkpoint(
+        self, deploy_dir, *, sentinel_filename: str = ".export_complete"
+    ) -> None:
         """Collectively gather FSDP weights on all ranks and write deploy_gr00t on rank 0."""
         import gc
         from pathlib import Path
@@ -226,10 +228,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 target,
                 source_checkpoint_dir=self.cfg.actor.model.model_path,
                 state_dict=full_sd,
+                sentinel_filename=sentinel_filename,
             )
             self.logger.info(
-                "Exported native serve_groot.py deployment checkpoint -> %s",
+                "Exported native serve_groot.py deployment checkpoint -> %s (sentinel=%s)",
                 target,
+                sentinel_filename,
             )
         del full_sd
         gc.collect()
@@ -240,6 +244,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         step,
         export_deploy: bool = True,
         save_full_model_weights: bool | None = None,
+        publish_export_sentinel: bool = True,
     ):
         is_gr00t_n1d7 = (
             SupportedModel(self.cfg.actor.model.model_type)
@@ -264,7 +269,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     if base_path.name == "actor"
                     else base_path / "actor" / "deploy_gr00t"
                 )
-                self._export_gr00t_deploy_checkpoint(deploy_dir)
+                self._export_gr00t_deploy_checkpoint(
+                    deploy_dir,
+                    sentinel_filename=(
+                        ".export_complete"
+                        if publish_export_sentinel
+                        else ".export_staged"
+                    ),
+                )
         finally:
             if (
                 do_export_deploy
@@ -744,6 +756,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 world_size=self._world_size,
                 seed=int(self.cfg.actor.seed),
                 num_workers=int(self.cfg.actor.get("sft_num_workers", 2)),
+                raw_frame_cache_dir=self.cfg.actor.get("sft_raw_frame_cache_dir", None),
+                max_open_caps=int(self.cfg.actor.get("sft_max_open_caps", 8)),
             )
             self.sft_iterator = iter(self.data_loader)
             self.train_epoch = 0
@@ -773,6 +787,44 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.sft_iterator = iter(self.data_loader)
             sft_batch = next(self.sft_iterator)
 
+        from collections.abc import Mapping
+
+        raw_sft = (
+            sft_batch["inputs"]
+            if isinstance(sft_batch, Mapping)
+            and "inputs" in sft_batch
+            and isinstance(sft_batch["inputs"], Mapping)
+            else sft_batch
+        )
+        sft_bs = 0
+        if isinstance(raw_sft, Mapping):
+            # Prefer explicit trajectory-level batch tensors (GR00T BatchFeature packs
+            # pixel_values by total patches, NOT batch size!).
+            for key in ("action", "state", "input_ids", "attention_mask"):
+                val = raw_sft.get(key)
+                if torch.is_tensor(val) and val.ndim >= 1:
+                    sft_bs = int(val.shape[0])
+                    break
+            if sft_bs <= 0 and SupportedModel(self.cfg.actor.model.model_type) != SupportedModel.GR00T_N1D7:
+                for val in raw_sft.values():
+                    if torch.is_tensor(val) and val.ndim >= 1:
+                        sft_bs = int(val.shape[0])
+                        break
+        if sft_bs <= 0:
+            if SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D7:
+                keys = list(raw_sft.keys()) if isinstance(raw_sft, Mapping) else type(raw_sft).__name__
+                raise ValueError(
+                    f"Unable to measure real GR00T Aux-SFT batch size from sft_batch (keys/type={keys!r}); "
+                    "expected Mapping containing batch-indexed 'action'/'state'/'input_ids' tensor."
+                )
+            sft_bs = int(
+                self.cfg.actor.get(
+                    "sft_micro_batch_size", self.cfg.actor.micro_batch_size
+                )
+            )
+        self._update_sft_consumed_windows = (
+            getattr(self, "_update_sft_consumed_windows", 0) + sft_bs
+        )
         sft_loss = self.model(
             data=sft_batch,
             forward_type=ForwardType.SFT,
@@ -838,15 +890,34 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             f"{rollout_size} is not divisible by {batch_size_per_rank}"
         )
         metrics = {}
-        if self.cfg.algorithm.get("recompute_logprobs", False):
+        self._update_sft_consumed_windows = 0
+        opt_steps_in_update = 0
+        recompute_lp = bool(self.cfg.algorithm.get("recompute_logprobs", False))
+        verify_lp_in_first_epoch = bool(
+            self.cfg.algorithm.get("verify_logprob_in_first_epoch", False)
+        )
+        if verify_lp_in_first_epoch and not recompute_lp:
+            if bool(self.cfg.algorithm.get("importance_sampling_fix", False)):
+                raise ValueError(
+                    "algorithm.verify_logprob_in_first_epoch=True with "
+                    "algorithm.recompute_logprobs=False is incompatible with "
+                    "algorithm.importance_sampling_fix=True (requires rollout_logprobs)."
+                )
+            if rollout_size != batch_size_per_rank:
+                raise ValueError(
+                    "algorithm.verify_logprob_in_first_epoch=True requires "
+                    f"rollout_size ({rollout_size}) == batch_size_per_rank ({batch_size_per_rank}) "
+                    "so every sample is verified before the first optimizer_step()."
+                )
+        if recompute_lp:
             append_to_dict(metrics, self.recompute_prev_logprobs(batch_size_per_rank))
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for _ in range(update_epoch):
+        for epoch_idx in range(update_epoch):
             rollout_dataloader_iter = split_dict_to_chunk(
                 self.rollout_batch,
                 rollout_size // batch_size_per_rank,
             )
-            for train_global_batch in rollout_dataloader_iter:
+            for gb_idx, train_global_batch in enumerate(rollout_dataloader_iter):
                 # split batch into micro_batches
                 train_global_batch_size = train_global_batch["prev_logprobs"].shape[0]
                 assert (
@@ -863,20 +934,44 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     train_global_batch_size // self.cfg.actor.micro_batch_size,
                 )
 
+                first_epoch_lp_acc = (
+                    {
+                        "abs_sum": None,
+                        "count": None,
+                        "joint_max": None,
+                        "elem_max": None,
+                        "nonfinite": None,
+                    }
+                    if (
+                        verify_lp_in_first_epoch
+                        and not recompute_lp
+                        and epoch_idx == 0
+                        and gb_idx == 0
+                    )
+                    else None
+                )
+
                 self.optimizer.zero_grad()
                 for idx, batch in enumerate(train_micro_batch):
                     self.train_micro_batch(
                         micro_batch=batch,
                         metrics=metrics,
                         is_last=(idx + 1) == self.gradient_accumulation,
+                        first_epoch_lp_acc=first_epoch_lp_acc,
                     )
                     # avoid gpu memory leak
                     train_micro_batch[idx] = None
                     del batch
 
+                if first_epoch_lp_acc is not None:
+                    self._finalize_first_epoch_logprob_check(
+                        first_epoch_lp_acc, metrics
+                    )
+
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
+                opt_steps_in_update += 1
                 if bool(self.cfg.actor.get("fail_on_nonfinite_grad", False)):
                     import math
 
@@ -940,6 +1035,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        mean_metric_dict["actor/ppo_chunks"] = float(rollout_size * self._world_size)
+        mean_metric_dict["actor/opt_steps_in_update"] = float(opt_steps_in_update)
+        if self.enable_sft_co_train:
+            sft_win_total = float(getattr(self, "_update_sft_consumed_windows", 0))
+            if torch.distributed.is_initialized() and self._world_size > 1:
+                t_win = torch.tensor(sft_win_total, device=self.device, dtype=torch.float64)
+                torch.distributed.all_reduce(t_win, op=torch.distributed.ReduceOp.SUM)
+                sft_win_total = float(t_win.item())
+            mean_metric_dict["actor/sft_consumed_windows"] = sft_win_total
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -950,17 +1054,146 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         return mean_metric_dict
 
+    def _accumulate_first_epoch_logprob_gap(
+        self,
+        acc: dict[str, torch.Tensor | None],
+        actor_logprobs: torch.Tensor,
+        raw_prev_logprobs: torch.Tensor,
+        loss_mask: torch.Tensor | None,
+        logprob_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Accumulate unrounded rollout-vs-actor logprob gap on device during Epoch 0."""
+        with torch.no_grad():
+            actor_lp = actor_logprobs.detach().to(raw_prev_logprobs.dtype)
+            if actor_lp.shape != raw_prev_logprobs.shape:
+                raise ValueError(
+                    f"First-epoch actor logprobs shape {actor_lp.shape} must match "
+                    f"rollout prev_logprobs shape {raw_prev_logprobs.shape}."
+                )
+            log_ratio = _reshape_recompute_logprob_gap(
+                actor_lp - raw_prev_logprobs, self.cfg
+            )
+            lp_mask = None
+            if loss_mask is not None:
+                lp_mask = loss_mask.bool()
+                while lp_mask.ndim < log_ratio.ndim:
+                    lp_mask = lp_mask.unsqueeze(-1)
+                lp_mask = lp_mask.expand_as(log_ratio)
+            # Combine executed-token mask (e.g. post-terminal auto-reset padding) into the
+            # active mask so zeroed unexecuted slots do not dilute the mean denominator.
+            if torch.is_tensor(logprob_mask):
+                exec_m = _reshape_recompute_logprob_gap(
+                    logprob_mask.detach().to(device=log_ratio.device, dtype=torch.bool),
+                    self.cfg,
+                )
+                while exec_m.ndim < log_ratio.ndim:
+                    exec_m = exec_m.unsqueeze(-1)
+                exec_m = exec_m.expand_as(log_ratio)
+                lp_mask = exec_m if lp_mask is None else (lp_mask & exec_m)
+
+            masked_lr = (
+                log_ratio if lp_mask is None else log_ratio.masked_fill(~lp_mask, 0)
+            )
+            joint_abs = masked_lr.sum(dim=(-2, -1)).abs()
+            mb_nonfinite = (~torch.isfinite(masked_lr)).any() | (
+                ~torch.isfinite(joint_abs)
+            ).any()
+            mb_abs = (
+                log_ratio.abs()
+                if lp_mask is None
+                else log_ratio.abs().masked_fill(~lp_mask, 0)
+            )
+            mb_abs_sum = mb_abs.sum(dtype=torch.float64)
+            mb_count = (
+                torch.tensor(
+                    log_ratio.numel(), device=log_ratio.device, dtype=torch.int64
+                )
+                if lp_mask is None
+                else lp_mask.sum(dtype=torch.int64)
+            )
+            mb_joint_max = joint_abs.max().to(torch.float64)
+            mb_elem_max = mb_abs.max().to(torch.float64)
+            if acc["abs_sum"] is None:
+                acc["abs_sum"] = mb_abs_sum
+                acc["count"] = mb_count
+                acc["joint_max"] = mb_joint_max
+                acc["elem_max"] = mb_elem_max
+                acc["nonfinite"] = mb_nonfinite
+            else:
+                acc["abs_sum"] = acc["abs_sum"] + mb_abs_sum
+                acc["count"] = acc["count"] + mb_count
+                acc["joint_max"] = torch.maximum(acc["joint_max"], mb_joint_max)
+                acc["elem_max"] = torch.maximum(acc["elem_max"], mb_elem_max)
+                acc["nonfinite"] = acc["nonfinite"] | mb_nonfinite
+
+    def _finalize_first_epoch_logprob_check(
+        self,
+        acc: dict[str, torch.Tensor | None],
+        metrics: dict[str, list[float]],
+    ) -> None:
+        """Emit exact rollout/actor logprob gap metrics and fail BEFORE optimizer_step()."""
+        if acc["abs_sum"] is None:
+            raise RuntimeError(
+                "First-epoch logprob check ran zero micro-batches before optimizer_step()."
+            )
+        nonfinite = bool(acc["nonfinite"].item())
+        count = int(acc["count"].item())
+        if nonfinite or count <= 0:
+            joint_gap = float("nan")
+            elem_gap = float("nan")
+            mean_gap = float("nan")
+        else:
+            joint_gap = float(acc["joint_max"].item())
+            elem_gap = float(acc["elem_max"].item())
+            mean_gap = float(acc["abs_sum"].item()) / float(count)
+        append_to_dict(
+            metrics,
+            {
+                "actor/rollout_train_logprob_gap": mean_gap,
+                "actor/rollout_train_joint_logprob_gap_max": joint_gap,
+                "actor/rollout_train_elem_logprob_gap_max": elem_gap,
+            },
+        )
+        max_gap = self.cfg.algorithm.get("max_recompute_logprob_gap", None)
+        # Enforce BOTH joint gap AND elementwise active gap so cancelling errors (+1 / -1)
+        # cannot slip past a zero-cap (or bounded-cap) guard, and reject zero verified entries.
+        local_failed = (
+            nonfinite
+            or count <= 0
+            or (
+                max_gap is not None
+                and not (joint_gap <= max_gap and elem_gap <= max_gap)
+            )
+        )
+        global_failed = local_failed
+        if torch.distributed.is_initialized() and self._world_size > 1:
+            fail_t = torch.tensor(
+                1 if local_failed else 0, device=self.device, dtype=torch.int32
+            )
+            torch.distributed.all_reduce(fail_t, op=torch.distributed.ReduceOp.MAX)
+            global_failed = bool(fail_t.item() > 0)
+        if global_failed:
+            self.optimizer.zero_grad()
+            raise ValueError(
+                "First-epoch in-place log-probability verification failed before optimizer_step: "
+                f"max_recompute_logprob_gap={max_gap}, joint_gap={joint_gap}, "
+                f"elem_gap={elem_gap}, mean_gap={mean_gap}, verified_entries={count}, "
+                f"nonfinite={nonfinite}, local_failed={local_failed}."
+            )
+
     def train_micro_batch(
         self,
         micro_batch: dict[str, torch.Tensor],
         metrics: dict[str, list[float]],
         *,
         is_last: bool,
+        first_epoch_lp_acc: dict[str, torch.Tensor | None] | None = None,
     ) -> None:
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
         advantages = micro_batch["advantages"]
         prev_logprobs = micro_batch["prev_logprobs"]
+        raw_prev_logprobs = prev_logprobs
         returns = micro_batch.get("returns", None)
         prev_values = micro_batch.get("prev_values", None)
         loss_mask = micro_batch.get("loss_mask", None)
@@ -1004,6 +1237,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     compute_values=compute_values,
                     use_cache=False,
                     **kwargs,
+                )
+
+            if first_epoch_lp_acc is not None:
+                self._accumulate_first_epoch_logprob_gap(
+                    first_epoch_lp_acc,
+                    output_dict["logprobs"],
+                    raw_prev_logprobs,
+                    loss_mask,
+                    logprob_mask=output_dict.get("logprob_mask", None),
                 )
 
             if SupportedModel(self.cfg.actor.model.model_type) in [

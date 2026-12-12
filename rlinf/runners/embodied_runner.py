@@ -29,12 +29,15 @@ from rlinf.data.schema.embodied_trajectory import (
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import (
+    find_matching_abort_marker,
     inspect_checkpoint_dir,
     is_formal_checkpoint_step,
+    is_matching_abort_marker,
     is_valid_checkpoint_approval,
     parse_global_step_from_checkpoint_path,
     parse_recovery_marker,
     preceding_formal_step,
+    read_deploy_export_meta,
     read_deploy_export_sentinel,
     validate_dcp_checkpoint,
 )
@@ -367,7 +370,7 @@ class EmbodiedRunner:
         resume_path = Path(resume_dir)
         save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
         out_dir = Path(str(self.cfg.runner.logger.log_path))
-        hold_enabled = bool(self.cfg.runner.get("hold_after_save_for_approval", False))
+        hold_enabled, async_notify = self._eval_protocol_enabled()
         ckpts_root = (
             resume_path.parent
             if resume_path.parent.is_dir()
@@ -380,7 +383,47 @@ class EmbodiedRunner:
             out_dir=out_dir,
             require_formal_approval_for_recovery=hold_enabled,
             checkpoints_root=ckpts_root,
+            check_abort_markers=(hold_enabled or async_notify),
         )
+
+    def _record_formal_ancestry_chain(
+        self,
+        lineage: dict[int, tuple[str, str]],
+        ckpts_root,
+        start_step: int,
+        start_eid: str,
+    ) -> None:
+        from pathlib import Path
+
+        root = Path(ckpts_root)
+        cur_step: int | None = int(start_step)
+        cur_eid: str | None = str(start_eid)
+        visited: set[int] = set()
+        while (
+            cur_step is not None
+            and cur_step > 0
+            and cur_step not in visited
+            and isinstance(cur_eid, str)
+            and cur_eid.strip()
+        ):
+            visited.add(cur_step)
+            cand_path = root / f"global_step_{cur_step}"
+            lineage[cur_step] = (str(cand_path.resolve()), cur_eid.strip())
+            ok_m, meta, _ = read_deploy_export_meta(cand_path / "actor" / "deploy_gr00t")
+            if not ok_m or not meta or str(meta.get("export_id", "")).strip() != cur_eid.strip():
+                break
+            nxt_step = meta.get("parent_formal_step")
+            nxt_eid = meta.get("parent_formal_export_id")
+            if (
+                type(nxt_step) is int
+                and 0 < nxt_step < cur_step
+                and isinstance(nxt_eid, str)
+                and nxt_eid.strip()
+            ):
+                cur_step = nxt_step
+                cur_eid = nxt_eid.strip()
+            else:
+                break
 
     def _record_resumed_formal_lineage(self, insp) -> None:
         from pathlib import Path
@@ -403,22 +446,31 @@ class EmbodiedRunner:
                         f"loaded {insp.path} (export_id={insp.export_id!r}) conflicts with "
                         f"destination {dest_same_step} (export_id={dest_eid!r})"
                     )
-            lineage[int(insp.step)] = (str(insp.path.resolve()), str(insp.export_id))
+            self._record_formal_ancestry_chain(
+                lineage, insp.path.parent, int(insp.step), str(insp.export_id)
+            )
         elif insp.kind == "recovery" and insp.recovery_meta:
             p_step = insp.recovery_meta.get("parent_formal_step")
             p_eid = insp.recovery_meta.get("parent_formal_export_id")
             if type(p_step) is int and p_step > 0 and isinstance(p_eid, str) and p_eid:
-                parent_path = insp.path.parent / f"global_step_{p_step}"
-                lineage[p_step] = (str(parent_path.resolve()), p_eid)
+                self._record_formal_ancestry_chain(
+                    lineage, insp.path.parent, int(p_step), str(p_eid)
+                )
         elif insp.kind == "formal_off_interval":
+            if insp.export_id:
+                self._record_formal_ancestry_chain(
+                    lineage, insp.path.parent, int(insp.step), str(insp.export_id)
+                )
             p_step = preceding_formal_step(insp.step, save_interval)
-            if p_step > 0:
+            if p_step > 0 and p_step not in lineage:
                 parent_path = insp.path.parent / f"global_step_{p_step}"
                 p_ok, p_eid, _ = read_deploy_export_sentinel(
                     parent_path / "actor" / "deploy_gr00t"
                 )
                 if p_ok and p_eid:
-                    lineage[p_step] = (str(parent_path.resolve()), p_eid)
+                    self._record_formal_ancestry_chain(
+                        lineage, insp.path.parent, int(p_step), str(p_eid)
+                    )
 
     def _restore_guard_state_from_recovery_meta(self, recovery_meta: dict) -> None:
         guard_state = recovery_meta.get("guard_state")
@@ -470,8 +522,11 @@ class EmbodiedRunner:
             return False
         return True
 
-    def _maybe_checkpoint(self) -> None:
-        """Save formal or rolling DCP recovery checkpoint STRICTLY AFTER step guards pass."""
+    def _maybe_checkpoint(self) -> bool:
+        """Save formal or rolling DCP recovery checkpoint STRICTLY AFTER step guards pass.
+
+        Returns False if a matching late ABORT marker cancelled recovery publication.
+        """
         _, save_model, _ = check_progress(
             self.global_step,
             self.max_steps,
@@ -487,7 +542,8 @@ class EmbodiedRunner:
             self._save_checkpoint()
             self._last_saved_step = int(self.global_step)
         elif self._should_save_recovery_checkpoint(int(self.global_step)):
-            self._save_recovery_checkpoint()
+            return self._save_recovery_checkpoint()
+        return True
 
     def _maybe_eval_and_checkpoint(self, step: int) -> dict:
         eval_metrics = self._maybe_eval(step)
@@ -627,8 +683,162 @@ class EmbodiedRunner:
     ) -> bool:
         return is_valid_checkpoint_approval(data, expected_step, expected_export_id)
 
+    def _eval_protocol_enabled(self) -> tuple[bool, bool]:
+        hold_enabled = bool(self.cfg.runner.get("hold_after_save_for_approval", False))
+        async_notify = bool(self.cfg.runner.get("async_eval_notify_on_save", False))
+        return hold_enabled, async_notify
+
+    def _find_active_abort_marker(self, up_to_step: int):
+        """Return a matching ABORT_step_<k>.json for active formal ancestry k <= up_to_step.
+
+        Preserves loaded source ancestors even when the destination tree mirrors the same
+        step, and walks recorded ``parent_formal_step`` / ``parent_formal_export_id`` links
+        so verdicts targeting an ancestor generation A are never lost when step k is
+        later replaced by generation B.
+        """
+        from pathlib import Path
+
+        hold_enabled, async_notify = self._eval_protocol_enabled()
+        if not (hold_enabled or async_notify) or int(up_to_step) <= 0:
+            return None
+
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        exp_name = str(self.cfg.runner.logger.experiment_name)
+        dest_ckpts = out_dir / exp_name / "checkpoints"
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        resumed_dir = getattr(self, "_resumed_from_dir", None)
+        resumed_insp = getattr(self, "_resumed_checkpoint_inspection", None)
+        resumed_ckpts = Path(resumed_dir).parent if resumed_dir else None
+        lineage = getattr(self, "_active_formal_lineage", None) or {}
+
+        # Preserve every distinct (step_k, export_id, ckpts_root) in active ancestry.
+        checks: list[tuple[int, str | None, Path | None]] = []
+        seen_checks: set[tuple[int, str | None, str | None]] = set()
+
+        def _add_check(step_k: int, eid: str | None, ck_root: Path | None) -> None:
+            if step_k <= 0 or step_k > int(up_to_step):
+                return
+            eid_norm = eid.strip() if isinstance(eid, str) and eid.strip() else None
+            root_norm = str(ck_root.resolve()) if ck_root is not None else None
+            key = (int(step_k), eid_norm, root_norm)
+            if key in seen_checks:
+                return
+            seen_checks.add(key)
+            checks.append((int(step_k), eid_norm, ck_root))
+
+        def _add_with_recorded_parents(
+            step_k: int, ck_root: Path, expected_eid: str | None = None
+        ) -> None:
+            cur_step: int | None = int(step_k)
+            cur_expected = expected_eid
+            visited: set[int] = set()
+            while cur_step is not None and 0 < cur_step <= int(up_to_step) and cur_step not in visited:
+                visited.add(cur_step)
+                cand = ck_root / f"global_step_{cur_step}"
+                ok_m, meta, _ = read_deploy_export_meta(cand / "actor" / "deploy_gr00t")
+                found_eid = str(meta["export_id"]).strip() if (ok_m and meta) else None
+                eff_eid = cur_expected or found_eid
+                if eff_eid is None:
+                    break
+                _add_check(cur_step, eff_eid, ck_root)
+                if not (ok_m and meta):
+                    break
+                # Only walk metadata parent links belonging to the matched generation.
+                if found_eid != eff_eid:
+                    break
+                p_step = meta.get("parent_formal_step")
+                p_eid = meta.get("parent_formal_export_id")
+                if (
+                    type(p_step) is int
+                    and 0 < p_step < cur_step
+                    and isinstance(p_eid, str)
+                    and p_eid.strip()
+                ):
+                    cur_step = p_step
+                    cur_expected = p_eid.strip()
+                else:
+                    break
+
+        # 1) Recorded in-run & resumed formal lineage (retains source checkpoints_root!).
+        for l_step, (l_path_str, l_eid) in lineage.items():
+            if int(l_step) <= int(up_to_step):
+                l_root = Path(l_path_str).parent
+                _add_with_recorded_parents(int(l_step), l_root, expected_eid=l_eid)
+
+        # 2) Resumed checkpoint inspection (formal or recovery parent).
+        if resumed_insp is not None and resumed_insp.valid and resumed_ckpts is not None:
+            if (
+                resumed_insp.kind in ("formal", "formal_off_interval")
+                and resumed_insp.step <= int(up_to_step)
+            ):
+                _add_with_recorded_parents(
+                    int(resumed_insp.step), resumed_ckpts, expected_eid=resumed_insp.export_id
+                )
+            elif resumed_insp.kind == "recovery" and resumed_insp.recovery_meta:
+                p_step = resumed_insp.recovery_meta.get("parent_formal_step")
+                p_eid = resumed_insp.recovery_meta.get("parent_formal_export_id")
+                if isinstance(p_step, int) and 0 < p_step <= int(up_to_step):
+                    _add_with_recorded_parents(
+                        int(p_step),
+                        resumed_ckpts,
+                        expected_eid=(str(p_eid) if isinstance(p_eid, str) else None),
+                    )
+
+        # 3) Current destination formal exports (and resumed tree exports if distinct).
+        formal_steps: list[int] = []
+        if save_interval > 0:
+            k = save_interval
+            while k <= int(up_to_step):
+                formal_steps.append(k)
+                k += save_interval
+        if int(up_to_step) >= int(self.max_steps) and int(self.max_steps) not in formal_steps:
+            formal_steps.append(int(self.max_steps))
+
+        resumed_step = (
+            int(resumed_insp.step)
+            if (resumed_insp is not None and resumed_insp.valid)
+            else (
+                parse_global_step_from_checkpoint_path(resumed_dir)
+                if resumed_dir
+                else -1
+            )
+        )
+        for k in formal_steps:
+            _add_with_recorded_parents(k, dest_ckpts)
+            if (
+                resumed_ckpts is not None
+                and resumed_ckpts.resolve() != dest_ckpts.resolve()
+                and k <= resumed_step
+            ):
+                _add_with_recorded_parents(k, resumed_ckpts)
+
+        for k, eid, ck_root in sorted(checks, key=lambda item: item[0], reverse=True):
+            matched = find_matching_abort_marker(
+                k,
+                out_dir=out_dir,
+                checkpoints_root=ck_root,
+                expected_export_id=eid,
+                expected_experiment_name=exp_name,
+            )
+            if matched is not None:
+                return matched
+        return None
+
+    def _has_active_abort_before_save(self) -> bool:
+        """Poll matching late ABORT markers BEFORE checkpoint publication/pruning."""
+        active_abort = self._find_active_abort_marker(int(self.global_step))
+        if active_abort is not None:
+            self.logger.warning(
+                "[CHECKPOINT_HOLD] Active abort marker detected before checkpoint save at step %d: %s (%s). Halting cleanly without saving/pruning.",
+                int(self.global_step),
+                active_abort,
+                active_abort.read_text().strip(),
+            )
+            return True
+        return False
+
     def _reconcile_resume_hold_and_pause(self) -> bool:
-        """Enforce pending PAUSE_REASON, ABORT, recovery validation, or formal approval BEFORE any resumed rollout.
+        """Enforce pending PAUSE_REASON, ABORT, recovery validation, or formal approval/notification BEFORE any resumed rollout.
 
         Returns True to proceed with training loop, False to abort cleanly.
         """
@@ -653,20 +863,21 @@ class EmbodiedRunner:
                     f"{resumed_insp.reason}"
                 )
             self._resumed_checkpoint_inspection = resumed_insp
+            self._record_resumed_formal_lineage(resumed_insp)
             if resumed_insp.kind == "recovery" and resumed_insp.recovery_meta:
                 self._restore_guard_state_from_recovery_meta(resumed_insp.recovery_meta)
 
-        if step_now <= 0 or not bool(
-            self.cfg.runner.get("hold_after_save_for_approval", False)
-        ):
+        hold_enabled, async_notify = self._eval_protocol_enabled()
+        if step_now <= 0 or not (hold_enabled or async_notify):
             return True
 
-        abort_path = out_dir / f"ABORT_step_{step_now}.json"
-        if abort_path.is_file():
+        active_abort = self._find_active_abort_marker(step_now)
+        if active_abort is not None:
             self.logger.warning(
-                "[CHECKPOINT_HOLD] Abort marker present on resume at step %d: %s",
+                "[CHECKPOINT_HOLD] Active abort marker present on resume at step %d: %s (%s)",
                 step_now,
-                abort_path.read_text(),
+                active_abort,
+                active_abort.read_text().strip(),
             )
             return False
 
@@ -683,6 +894,7 @@ class EmbodiedRunner:
         save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
         await_path = out_dir / f"AWAITING_APPROVAL_step_{step_now}.json"
         await_final_path = out_dir / f"AWAITING_FINAL_AUDIT_step_{step_now}.json"
+        async_ready_path = out_dir / f"ASYNC_EVAL_READY_step_{step_now}.json"
         at_checkpoint_boundary = (
             is_formal_checkpoint_step(step_now, save_interval, int(self.max_steps))
             or (
@@ -691,6 +903,7 @@ class EmbodiedRunner:
             )
             or await_path.is_file()
             or await_final_path.is_file()
+            or async_ready_path.is_file()
         )
         if at_checkpoint_boundary:
             self._last_saved_step = step_now
@@ -698,25 +911,36 @@ class EmbodiedRunner:
         return True
 
     def _maybe_hold_for_checkpoint_approval(self) -> bool:
-        """Block after checkpoint save until n200 gate_continue_pass + Astra GO approval file arrives.
+        """Enforce checkpoint approval/async-export markers and matching late ABORT markers.
 
         Returns True to continue training, False to abort cleanly.
         """
         saved_step = getattr(self, "_last_saved_step", None)
         self._last_saved_step = None
-        if saved_step is None or not bool(
-            self.cfg.runner.get("hold_after_save_for_approval", False)
-        ):
+        hold_enabled, async_notify = self._eval_protocol_enabled()
+        if not (hold_enabled or async_notify):
+            return True
+
+        active_abort = self._find_active_abort_marker(int(self.global_step))
+        if active_abort is not None:
+            self.logger.warning(
+                "[CHECKPOINT_HOLD] Active abort marker detected at step %d: %s (%s). Halting cleanly.",
+                int(self.global_step),
+                active_abort,
+                active_abort.read_text().strip(),
+            )
+            return False
+
+        if saved_step is None:
             return True
 
         import json
         from pathlib import Path
 
         out_dir = Path(str(self.cfg.runner.logger.log_path))
+        exp_name = str(self.cfg.runner.logger.experiment_name)
         default_ckpt_dir = (
-            out_dir
-            / str(self.cfg.runner.logger.experiment_name)
-            / f"checkpoints/global_step_{saved_step}"
+            out_dir / exp_name / f"checkpoints/global_step_{saved_step}"
         )
         resumed_dir = getattr(self, "_resumed_from_dir", None)
         if (
@@ -746,12 +970,15 @@ class EmbodiedRunner:
             )
 
         payload = {
+            "experiment_name": exp_name,
+            "run_dir": str(out_dir),
             "global_step": int(saved_step),
             "max_steps": int(self.max_steps),
             "checkpoint_dir": str(ckpt_dir),
             "deploy_gr00t_dir": str(deploy_dir),
             "export_complete": True,
             "export_id": export_id,
+            "async_non_blocking": not hold_enabled,
             "requires": {
                 "step": int(saved_step),
                 "export_id": export_id,
@@ -768,6 +995,19 @@ class EmbodiedRunner:
                 "[CHECKPOINT_HOLD] Final step %d (export_id=%s) saved & marked awaiting final n200 + Astra acceptance.",
                 saved_step,
                 export_id,
+            )
+            return True
+
+        if not hold_enabled:
+            ready_path = self._write_atomic_runner_json(
+                f"ASYNC_EVAL_READY_step_{saved_step}.json", payload
+            )
+            self.logger.info(
+                "[ASYNC_EVAL] Formal checkpoint step %d (export_id=%s) exported -> %s. Continuing non-stop into step %d.",
+                saved_step,
+                export_id,
+                ready_path,
+                saved_step + 1,
             )
             return True
 
@@ -788,11 +1028,20 @@ class EmbodiedRunner:
             abort_path,
         )
         while True:
-            if abort_path.is_file():
+            matched_abort = find_matching_abort_marker(
+                int(saved_step),
+                out_dir=out_dir,
+                checkpoints_root=ckpt_dir.parent,
+                expected_export_id=export_id,
+                expected_experiment_name=exp_name,
+            ) or self._find_active_abort_marker(int(saved_step))
+            if matched_abort is not None:
                 self.logger.warning(
-                    "[CHECKPOINT_HOLD] Abort marker detected at step %d: %s",
+                    "[CHECKPOINT_HOLD] Abort marker detected at step %d (export_id=%s): %s (%s)",
                     saved_step,
-                    abort_path.read_text(),
+                    export_id,
+                    matched_abort,
+                    matched_abort.read_text().strip(),
                 )
                 return False
             if approve_path.is_file():
@@ -1055,7 +1304,10 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
-            self._maybe_checkpoint()
+            if self._has_active_abort_before_save():
+                break
+            if not self._maybe_checkpoint():
+                break
             if not self._maybe_hold_for_checkpoint_approval():
                 break
 
@@ -1169,7 +1421,10 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
-            self._maybe_checkpoint()
+            if self._has_active_abort_before_save():
+                break
+            if not self._maybe_checkpoint():
+                break
             if not self._maybe_hold_for_checkpoint_approval():
                 break
 
@@ -1202,9 +1457,98 @@ class EmbodiedRunner:
 
         self._finish_run()
 
+    def _is_gr00t_formal_export_actor(self) -> bool:
+        """Return True when this run uses GR00T formal deploy exports or formal eval protocol."""
+        actor_cfg = self.cfg.get("actor", None)
+        model_cfg = actor_cfg.get("model", None) if actor_cfg is not None else None
+        model_type = model_cfg.get("model_type", None) if model_cfg is not None else None
+        if isinstance(model_type, str) and model_type.strip().lower() == "gr00t_n1d7":
+            return True
+        hold_enabled, async_notify = self._eval_protocol_enabled()
+        return bool(hold_enabled or async_notify)
+
+    @staticmethod
+    def _compute_deploy_artifact_digests(deploy_dir) -> tuple[str, dict[str, str]]:
+        """Compute SHA256 of model.safetensors.index.json and every shard in a nonempty weight_map."""
+        import hashlib
+        import json
+        from pathlib import Path
+
+        dep = Path(deploy_dir)
+        idx_path = dep / "model.safetensors.index.json"
+        if not idx_path.is_file() or idx_path.stat().st_size <= 0:
+            raise RuntimeError(f"Deploy export {dep} missing or empty model.safetensors.index.json")
+
+        def _sha256(p: Path) -> str:
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        idx_sha = _sha256(idx_path)
+        try:
+            idx_data = json.loads(idx_path.read_text())
+        except Exception as exc:
+            raise RuntimeError(f"Deploy export {dep} has unreadable model.safetensors.index.json: {exc}") from exc
+        wmap = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+        if not isinstance(wmap, dict) or len(wmap) == 0:
+            raise RuntimeError(
+                f"Deploy export {dep} has missing or empty weight_map in model.safetensors.index.json"
+            )
+        shard_set: set[str] = set()
+        for k, v in wmap.items():
+            if not isinstance(k, str) or not k.strip():
+                raise RuntimeError(f"Deploy export {dep} has invalid weight_map key: {k!r}")
+            if (
+                not isinstance(v, str)
+                or not v.strip()
+                or Path(v).is_absolute()
+                or Path(v).name != v
+                or v in (".", "..")
+                or not v.endswith(".safetensors")
+            ):
+                raise RuntimeError(
+                    f"Deploy export {dep} has malformed or non-.safetensors shard reference in weight_map[{k!r}]={v!r}"
+                )
+            shard_set.add(v)
+        shard_digests: dict[str, str] = {}
+        for name in sorted(shard_set):
+            sp = dep / name
+            if not sp.is_file() or sp.stat().st_size <= 0:
+                raise RuntimeError(
+                    f"Deploy export {dep} references missing/empty safetensors shard: {sp}"
+                )
+            shard_digests[name] = _sha256(sp)
+        return idx_sha, shard_digests
+
     def _save_checkpoint(self):
+        import json
         from pathlib import Path
         import shutil
+
+        step_now = int(self.global_step)
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        parent_step = preceding_formal_step(step_now, save_interval)
+        ckpts_root = self._checkpoints_root()
+        lineage = getattr(self, "_active_formal_lineage", None) or {}
+        is_off_interval = save_interval > 0 and (step_now % save_interval != 0)
+        is_formal_deploy_run = self._is_gr00t_formal_export_actor()
+        require_parent = (
+            is_formal_deploy_run
+            and parent_step > 0
+            and (
+                is_off_interval
+                or (parent_step in lineage)
+                or (ckpts_root / f"global_step_{parent_step}").exists()
+            )
+        )
+        # Resolve & validate preceding formal lineage BEFORE invoking actor save.
+        parent_eid = (
+            self._resolve_parent_formal_export_id(ckpts_root, parent_step)
+            if require_parent
+            else None
+        )
 
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base_output_dir = os.path.join(
@@ -1214,53 +1558,91 @@ class EmbodiedRunner:
         )
         actor_save_path = Path(base_output_dir) / "actor"
         actor_save_path.mkdir(parents=True, exist_ok=True)
-        # Invalidate completion sentinels and stale DCP state BEFORE writing new shards
+        deploy_dir = actor_save_path / "deploy_gr00t"
+        staged_path = deploy_dir / ".export_staged"
+        sentinel_path = deploy_dir / ".export_complete"
+        # Invalidate completion/staged sentinels and stale DCP state BEFORE writing new shards
         # so an interrupted re-export can never leave a previous export looking complete.
         for stale_marker in (
             actor_save_path / ".recovery_complete",
-            actor_save_path / "deploy_gr00t" / ".export_complete",
+            sentinel_path,
+            staged_path,
         ):
             if stale_marker.exists():
                 stale_marker.unlink()
         stale_dcp = actor_save_path / "dcp_checkpoint"
         if stale_dcp.exists():
             shutil.rmtree(stale_dcp)
-        self.actor.save_checkpoint(str(actor_save_path), self.global_step).wait()
-        dep_ok, fresh_eid, _ = read_deploy_export_sentinel(
-            actor_save_path / "deploy_gr00t"
+
+        if is_formal_deploy_run:
+            # Runner owns public .export_complete publication: actor writes private
+            # .export_staged so hashing and final parent validation complete BEFORE
+            # .export_complete ever becomes visible to inspection or async watchers.
+            self.actor.save_checkpoint(
+                str(actor_save_path),
+                self.global_step,
+                publish_export_sentinel=False,
+            ).wait()
+        else:
+            self.actor.save_checkpoint(str(actor_save_path), self.global_step).wait()
+
+        # Check private staged sentinel first (normal runner-owned publication path), or
+        # fallback to legacy direct sentinel if a custom actor ignored publish_export_sentinel.
+        meta_source = staged_path if staged_path.is_file() else (
+            sentinel_path if sentinel_path.is_file() else None
         )
-        if dep_ok and fresh_eid:
-            import json
-
-            step_now = int(self.global_step)
-            save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
-            parent_step = preceding_formal_step(step_now, save_interval)
-            parent_eid = None
-            if parent_step > 0:
-                try:
-                    parent_eid = self._resolve_parent_formal_export_id(
-                        self._checkpoints_root(), parent_step
+        if meta_source is not None:
+            raw_meta = json.loads(meta_source.read_text())
+            fresh_eid = raw_meta.get("export_id") if isinstance(raw_meta, dict) else None
+            if not isinstance(fresh_eid, str) or not fresh_eid.strip():
+                if sentinel_path.exists():
+                    sentinel_path.unlink()
+                raise RuntimeError(
+                    f"Staged deploy export at {deploy_dir} missing valid export_id: {raw_meta!r}"
+                )
+            try:
+                idx_sha, shard_digests = self._compute_deploy_artifact_digests(deploy_dir)
+                # Re-validate original parent lineage & active ABORT status AFTER hashing,
+                # immediately before exposing public .export_complete!
+                if require_parent:
+                    verified_parent_eid = self._resolve_parent_formal_export_id(
+                        ckpts_root, parent_step
                     )
-                except RuntimeError:
-                    # Off-interval final exports MUST record parent lineage if a formal
-                    # boundary preceded them; scheduled interval boundaries tolerate
-                    # single-segment runs resumed externally without older ancestors.
-                    if save_interval > 0 and step_now % save_interval != 0:
-                        raise
-            sentinel_path = actor_save_path / "deploy_gr00t" / ".export_complete"
-            meta = json.loads(sentinel_path.read_text())
-            meta["step"] = step_now
-            meta["parent_formal_step"] = int(parent_step)
-            meta["parent_formal_export_id"] = parent_eid
-            tmp_sentinel = sentinel_path.with_name(".export_complete.tmp")
-            tmp_sentinel.write_text(json.dumps(meta, indent=2) + "\n")
-            os.replace(tmp_sentinel, sentinel_path)
+                    if parent_eid is not None and verified_parent_eid != parent_eid:
+                        raise RuntimeError(
+                            f"Preceding formal parent step {parent_step} changed during export "
+                            f"from {parent_eid!r} to {verified_parent_eid!r}"
+                        )
+                    parent_eid = verified_parent_eid
+                late_abort = self._find_active_abort_marker(step_now)
+                if late_abort is not None:
+                    raise RuntimeError(
+                        f"Active abort marker visible before formal export publication at step {step_now}: {late_abort}"
+                    )
+                meta = dict(raw_meta)
+                meta["step"] = step_now
+                meta["parent_formal_step"] = int(parent_step)
+                meta["parent_formal_export_id"] = parent_eid
+                meta["index_sha256"] = idx_sha
+                meta["shard_sha256s"] = shard_digests
+                tmp_sentinel = sentinel_path.with_name(".export_complete.tmp")
+                with open(tmp_sentinel, "w") as f:
+                    f.write(json.dumps(meta, indent=2) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_sentinel, sentinel_path)
+                if staged_path.exists():
+                    staged_path.unlink()
+            except Exception:
+                if sentinel_path.exists():
+                    sentinel_path.unlink()
+                raise
 
-            lineage = getattr(self, "_active_formal_lineage", None)
-            if lineage is None:
-                lineage = {}
-                self._active_formal_lineage = lineage
-            lineage[step_now] = (
+            lineage_map = getattr(self, "_active_formal_lineage", None)
+            if lineage_map is None:
+                lineage_map = {}
+                self._active_formal_lineage = lineage_map
+            lineage_map[step_now] = (
                 str(Path(base_output_dir).resolve()),
                 fresh_eid,
             )
@@ -1280,6 +1662,10 @@ class EmbodiedRunner:
         out_dir = Path(str(self.cfg.runner.logger.log_path))
         resolved_eid: str | None = None
 
+        hold_enabled, async_notify = self._eval_protocol_enabled()
+        exp_name = str(self.cfg.runner.logger.experiment_name)
+        check_aborts = hold_enabled or async_notify
+
         # Run the selector's FULL formal-parent validation (including DCP metadata +
         # shard extent verification, NOT just the deploy sentinel!) so any published
         # recovery checkpoint is guaranteed selectable by AUTO_RESUME on restart.
@@ -1290,6 +1676,7 @@ class EmbodiedRunner:
             out_dir=out_dir,
             require_formal_approval_for_recovery=False,
             checkpoints_root=Path(ckpts_dir),
+            check_abort_markers=check_aborts,
         )
         if not dest_insp.valid or dest_insp.kind != "formal" or not dest_insp.export_id:
             raise RuntimeError(
@@ -1298,10 +1685,12 @@ class EmbodiedRunner:
                 f"({dest_insp.reason}); keep complete formal checkpoints inside the same run directory"
             )
         dest_eid = dest_insp.export_id
+        loaded_ckpts_root: Path | None = None
 
         if parent_step in lineage:
             loaded_path_str, loaded_eid = lineage[parent_step]
             loaded_path = Path(loaded_path_str)
+            loaded_ckpts_root = loaded_path.parent
             loaded_insp = inspect_checkpoint_dir(
                 loaded_path,
                 save_interval=save_interval,
@@ -1309,6 +1698,7 @@ class EmbodiedRunner:
                 out_dir=out_dir,
                 require_formal_approval_for_recovery=False,
                 checkpoints_root=loaded_path.parent,
+                check_abort_markers=check_aborts,
             )
             if not loaded_insp.valid or loaded_insp.export_id != loaded_eid:
                 raise RuntimeError(
@@ -1325,13 +1715,24 @@ class EmbodiedRunner:
         else:
             resolved_eid = dest_eid
 
-        if bool(self.cfg.runner.get("hold_after_save_for_approval", False)):
-            out_dir = Path(str(self.cfg.runner.logger.log_path))
-            abort_path = out_dir / f"ABORT_step_{parent_step}.json"
-            if abort_path.is_file():
-                raise RuntimeError(
-                    f"Cannot publish recovery checkpoint after aborted formal step {parent_step}: {abort_path}"
+        if check_aborts:
+            for ck_root in (Path(ckpts_dir), loaded_ckpts_root):
+                if ck_root is None:
+                    continue
+                matched_abort = find_matching_abort_marker(
+                    parent_step,
+                    out_dir=out_dir,
+                    checkpoints_root=ck_root,
+                    expected_export_id=resolved_eid,
+                    expected_experiment_name=exp_name,
                 )
+                if matched_abort is not None:
+                    raise RuntimeError(
+                        f"Cannot publish recovery/off-interval checkpoint after aborted formal step "
+                        f"{parent_step} (export_id={resolved_eid!r}): {matched_abort}"
+                    )
+
+        if hold_enabled:
             approve_path = out_dir / f"APPROVED_step_{parent_step}.json"
             if not approve_path.is_file():
                 raise RuntimeError(
@@ -1346,7 +1747,7 @@ class EmbodiedRunner:
                 )
         return resolved_eid
 
-    def _save_recovery_checkpoint(self) -> None:
+    def _save_recovery_checkpoint(self) -> bool:
         import json
         from pathlib import Path
         import shutil
@@ -1395,6 +1796,21 @@ class EmbodiedRunner:
             save_full_model_weights=False,
         ).wait()
 
+        # Re-check matching late ABORT BEFORE committing .recovery_complete OR pruning
+        # the prior recovery checkpoint (an ABORT can arrive while DCP save is running).
+        late_abort = self._find_active_abort_marker(step_now)
+        if late_abort is not None:
+            self.logger.warning(
+                "[CHECKPOINT_HOLD] Active abort marker arrived during recovery save at step %d: "
+                "%s (%s). Aborting publication and retaining prior recovery checkpoint.",
+                step_now,
+                late_abort,
+                late_abort.read_text().strip(),
+            )
+            if stale_dcp.exists():
+                shutil.rmtree(stale_dcp, ignore_errors=True)
+            return False
+
         dcp_ok, dcp_reason = validate_dcp_checkpoint(actor_dir / "dcp_checkpoint")
         if not dcp_ok:
             raise RuntimeError(
@@ -1430,7 +1846,20 @@ class EmbodiedRunner:
             parent_step,
             parent_eid,
         )
+        # Recheck active ancestry right before pruning so a verdict arriving between
+        # publication and pruning never deletes the prior recovery checkpoint.
+        post_pub_abort = self._find_active_abort_marker(step_now)
+        if post_pub_abort is not None:
+            self.logger.warning(
+                "[CHECKPOINT_HOLD] Active abort marker visible before recovery prune at step %d: "
+                "%s (%s). Retaining prior recovery checkpoints and halting.",
+                step_now,
+                post_pub_abort,
+                post_pub_abort.read_text().strip(),
+            )
+            return False
         self._prune_older_recovery_checkpoints(ckpts_dir, current_step=step_now)
+        return True
 
     def _prune_older_recovery_checkpoints(self, ckpts_dir, *, current_step: int) -> None:
         from pathlib import Path

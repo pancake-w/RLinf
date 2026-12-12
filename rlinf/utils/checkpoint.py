@@ -245,6 +245,94 @@ def parse_recovery_marker(
     return True, data, "ok"
 
 
+def is_matching_abort_marker(
+    abort_path: str | os.PathLike[str],
+    *,
+    expected_step: int,
+    expected_export_id: str | None = None,
+    expected_experiment_name: str | None = None,
+) -> bool:
+    """Return True if ``abort_path`` applies to ``(expected_step, expected_export_id, expected_experiment_name)``.
+
+    Preserves the manual-abort convention: unreadable/plain-text files or JSON dicts
+    without ``export_id`` still match the step (unless scoped to a different
+    ``experiment_name`` or ``step``). Structured verdicts carrying ``export_id`` match
+    only the exact export generation so a verdict for superseded export A never halts
+    replacement export B.
+    """
+    p = Path(abort_path)
+    if not p.is_file():
+        return False
+    try:
+        data = json.loads(p.read_text())
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    if "step" in data and data["step"] is not None:
+        try:
+            if int(data["step"]) != int(expected_step):
+                return False
+        except (TypeError, ValueError):
+            return True
+    marker_exp = data.get("experiment_name")
+    if (
+        expected_experiment_name
+        and isinstance(marker_exp, str)
+        and marker_exp.strip()
+        and marker_exp.strip() != str(expected_experiment_name).strip()
+    ):
+        return False
+    marker_eid = data.get("export_id")
+    if (
+        expected_export_id
+        and isinstance(marker_eid, str)
+        and marker_eid.strip()
+    ):
+        return marker_eid.strip() == str(expected_export_id).strip()
+    return True
+
+
+def find_matching_abort_marker(
+    expected_step: int,
+    *,
+    out_dir: str | os.PathLike[str] | None = None,
+    checkpoints_root: str | os.PathLike[str] | None = None,
+    expected_export_id: str | None = None,
+    expected_experiment_name: str | None = None,
+) -> Path | None:
+    """Search destination ``out_dir`` and checkpoint source run dir for a matching ABORT marker.
+
+    When source and destination share ``log_root`` under distinct experiment names, both
+    ``(out_dir, expected_experiment_name)`` and ``(src_out, src_exp)`` are checked.
+    """
+    candidates: list[tuple[Path, str | None]] = []
+    if out_dir is not None:
+        candidates.append((Path(out_dir), expected_experiment_name))
+    if checkpoints_root is not None:
+        ckpts_p = Path(checkpoints_root)
+        if ckpts_p.name == "checkpoints" and ckpts_p.parent.parent != ckpts_p.parent:
+            src_exp = ckpts_p.parent.name
+            src_out = ckpts_p.parent.parent
+            candidates.append((src_out, src_exp))
+    seen: set[tuple[Path, str | None]] = set()
+    for mdir, exp_name in candidates:
+        p = mdir / f"ABORT_step_{int(expected_step)}.json"
+        rp = p.resolve() if p.exists() else p
+        key = (rp, exp_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_matching_abort_marker(
+            p,
+            expected_step=int(expected_step),
+            expected_export_id=expected_export_id,
+            expected_experiment_name=exp_name,
+        ):
+            return p
+    return None
+
+
 @dataclass(frozen=True)
 class CheckpointInspection:
     path: Path
@@ -266,6 +354,7 @@ def _verify_preceding_formal_boundary(
     out_dir: str | os.PathLike[str] | None,
     require_formal_approval: bool,
     checkpoints_root: Path,
+    check_abort_markers: bool = True,
 ) -> tuple[bool, str | None, str]:
     """Verify the preceding formal boundary exists, is valid, matches export_id (if given), and is approved."""
     parent_dir = checkpoints_root / f"global_step_{expected_parent}"
@@ -276,6 +365,7 @@ def _verify_preceding_formal_boundary(
         out_dir=out_dir,
         require_formal_approval_for_recovery=False,
         checkpoints_root=checkpoints_root,
+        check_abort_markers=check_abort_markers,
     )
     if not parent_insp.valid or parent_insp.kind != "formal" or not parent_insp.export_id:
         return (
@@ -291,6 +381,26 @@ def _verify_preceding_formal_boundary(
             f"step {step} bound to stale parent_formal_export_id={expected_parent_export_id!r} "
             f"(current global_step_{expected_parent} has export_id={parent_insp.export_id!r})",
         )
+    if check_abort_markers:
+        expected_exp_name = (
+            checkpoints_root.parent.name
+            if checkpoints_root.name == "checkpoints"
+            else None
+        )
+        matched_abort = find_matching_abort_marker(
+            expected_parent,
+            out_dir=out_dir,
+            checkpoints_root=checkpoints_root,
+            expected_export_id=parent_insp.export_id,
+            expected_experiment_name=expected_exp_name,
+        )
+        if matched_abort is not None:
+            return (
+                False,
+                parent_insp.export_id,
+                f"step {step} blocked by abort marker for preceding formal step "
+                f"{expected_parent} (export_id={parent_insp.export_id!r}): {matched_abort}",
+            )
     if require_formal_approval:
         if out_dir is None:
             return (
@@ -299,14 +409,6 @@ def _verify_preceding_formal_boundary(
                 "out_dir is required to verify preceding formal approval",
             )
         out_path = Path(out_dir)
-        abort_path = out_path / f"ABORT_step_{expected_parent}.json"
-        if abort_path.is_file():
-            return (
-                False,
-                parent_insp.export_id,
-                f"step {step} blocked by abort marker for preceding formal step "
-                f"{expected_parent}: {abort_path}",
-            )
         approve_path = out_path / f"APPROVED_step_{expected_parent}.json"
         if not approve_path.is_file():
             return (
@@ -343,6 +445,7 @@ def inspect_checkpoint_dir(
     out_dir: str | os.PathLike[str] | None = None,
     require_formal_approval_for_recovery: bool = False,
     checkpoints_root: str | os.PathLike[str] | None = None,
+    check_abort_markers: bool = True,
 ) -> CheckpointInspection:
     """Apply identical formal/recovery eligibility rules for auto and explicit resume."""
     ckpt_path = Path(ckpt_dir)
@@ -381,40 +484,97 @@ def inspect_checkpoint_dir(
         Path(checkpoints_root) if checkpoints_root is not None else ckpt_path.parent
     )
 
-    def _validate_off_interval_formal_parent() -> tuple[bool, str]:
-        """Enforce preceding-formal lineage for ANY off-interval formal export,
-        regardless of hold flag or whether ``step`` currently equals ``max_steps``."""
-        if not (is_off_interval and expected_parent > 0):
+    def _validate_formal_parent_lineage() -> tuple[bool, str]:
+        """Enforce preceding-formal lineage for formal exports.
+
+        - Off-interval formal exports MUST record ``parent_formal_step == expected_parent``
+          and a nonempty ``parent_formal_export_id`` matching a valid preceding formal
+          boundary (and approval if required).
+        - Scheduled formal exports that record a non-null ``parent_formal_export_id`` MUST
+          match the current preceding formal generation (preventing a descendant of
+          superseded export A from remaining valid after parent step was replaced by B)
+          and MUST NOT inherit a matching ABORT on that recorded parent export.
+        """
+        if expected_parent <= 0:
             return True, "ok"
-        off_parent_step = deploy_meta.get("parent_formal_step") if deploy_meta else None
-        off_parent_eid = (
+        rec_parent_step = deploy_meta.get("parent_formal_step") if deploy_meta else None
+        rec_parent_eid = (
             deploy_meta.get("parent_formal_export_id") if deploy_meta else None
         )
-        if type(off_parent_step) is not int or off_parent_step != expected_parent:
-            return (
-                False,
-                f"off-interval formal export step {step} parent_formal_step="
-                f"{off_parent_step!r} does not match expected preceding formal "
-                f"boundary {expected_parent}",
+        if is_off_interval:
+            if type(rec_parent_step) is not int or rec_parent_step != expected_parent:
+                return (
+                    False,
+                    f"off-interval formal export step {step} parent_formal_step="
+                    f"{rec_parent_step!r} does not match expected preceding formal "
+                    f"boundary {expected_parent}",
+                )
+            if not isinstance(rec_parent_eid, str) or not rec_parent_eid.strip():
+                return (
+                    False,
+                    f"off-interval formal export step {step} missing "
+                    f"parent_formal_export_id for preceding formal step {expected_parent}",
+                )
+            parent_ok, _, parent_reason = _verify_preceding_formal_boundary(
+                step=step,
+                expected_parent=expected_parent,
+                expected_parent_export_id=rec_parent_eid,
+                save_interval=save_interval,
+                max_steps=max_steps,
+                out_dir=out_dir,
+                require_formal_approval=require_formal_approval_for_recovery,
+                checkpoints_root=ckpt_root_path,
+                check_abort_markers=check_abort_markers,
             )
-        if not isinstance(off_parent_eid, str) or not off_parent_eid.strip():
-            return (
-                False,
-                f"off-interval formal export step {step} missing "
-                f"parent_formal_export_id for preceding formal step {expected_parent}",
-            )
-        parent_ok, _, parent_reason = _verify_preceding_formal_boundary(
-            step=step,
-            expected_parent=expected_parent,
-            expected_parent_export_id=off_parent_eid,
-            save_interval=save_interval,
-            max_steps=max_steps,
-            out_dir=out_dir,
-            require_formal_approval=require_formal_approval_for_recovery,
-            checkpoints_root=ckpt_root_path,
-        )
-        if not parent_ok:
-            return False, f"off-interval formal export {parent_reason}"
+            if not parent_ok:
+                return False, f"off-interval formal export {parent_reason}"
+            return True, "ok"
+
+        # Scheduled formal boundary: validate recorded parent_formal_export_id whenever present.
+        if isinstance(rec_parent_eid, str) and rec_parent_eid.strip():
+            if rec_parent_step is not None and (
+                type(rec_parent_step) is not int or rec_parent_step != expected_parent
+            ):
+                return (
+                    False,
+                    f"formal export step {step} parent_formal_step={rec_parent_step!r} "
+                    f"does not match expected preceding formal boundary {expected_parent}",
+                )
+            parent_dir = ckpt_root_path / f"global_step_{expected_parent}"
+            if parent_dir.exists():
+                parent_ok, _, parent_reason = _verify_preceding_formal_boundary(
+                    step=step,
+                    expected_parent=expected_parent,
+                    expected_parent_export_id=rec_parent_eid.strip(),
+                    save_interval=save_interval,
+                    max_steps=max_steps,
+                    out_dir=out_dir,
+                    require_formal_approval=False,
+                    checkpoints_root=ckpt_root_path,
+                    check_abort_markers=check_abort_markers,
+                )
+                if not parent_ok:
+                    return False, f"formal export {parent_reason}"
+            elif check_abort_markers:
+                expected_exp_name = (
+                    ckpt_root_path.parent.name
+                    if ckpt_root_path.name == "checkpoints"
+                    else None
+                )
+                matched_abort = find_matching_abort_marker(
+                    expected_parent,
+                    out_dir=out_dir,
+                    checkpoints_root=ckpt_root_path,
+                    expected_export_id=rec_parent_eid.strip(),
+                    expected_experiment_name=expected_exp_name,
+                )
+                if matched_abort is not None:
+                    return (
+                        False,
+                        f"formal export step {step} blocked by abort marker for recorded "
+                        f"parent formal step {expected_parent} (export_id={rec_parent_eid!r}): "
+                        f"{matched_abort}",
+                    )
         return True, "ok"
 
     if formal_boundary:
@@ -426,7 +586,7 @@ def inspect_checkpoint_dir(
                 kind="invalid",
                 reason=f"formal checkpoint step {step} invalid: {deploy_reason}",
             )
-        parent_ok, parent_reason = _validate_off_interval_formal_parent()
+        parent_ok, parent_reason = _validate_formal_parent_lineage()
         if not parent_ok:
             return CheckpointInspection(
                 path=ckpt_path,
@@ -449,7 +609,7 @@ def inspect_checkpoint_dir(
     # Enforces preceding-formal lineage independently of hold flag, and requires
     # preceding formal approval when holds are enabled.
     if deploy_ok and not rec_marker_exists:
-        parent_ok, parent_reason = _validate_off_interval_formal_parent()
+        parent_ok, parent_reason = _validate_formal_parent_lineage()
         if not parent_ok:
             return CheckpointInspection(
                 path=ckpt_path,
@@ -530,6 +690,7 @@ def inspect_checkpoint_dir(
         out_dir=out_dir,
         require_formal_approval=require_formal_approval_for_recovery,
         checkpoints_root=ckpt_root_path,
+        check_abort_markers=check_abort_markers,
     )
     if not parent_ok:
         return CheckpointInspection(
@@ -570,6 +731,7 @@ def find_prior_run_evidence(
                 "APPROVED_step_*.json",
                 "AWAITING_APPROVAL_step_*.json",
                 "AWAITING_FINAL_AUDIT_step_*.json",
+                "ASYNC_EVAL_READY_step_*.json",
                 "ABORT_step_*.json",
             ):
                 matches = sorted(p.name for p in out_path.glob(pattern))
@@ -585,6 +747,7 @@ def select_latest_valid_checkpoint(
     max_steps: int,
     out_dir: str | os.PathLike[str] | None = None,
     require_formal_approval_for_recovery: bool = False,
+    check_abort_markers: bool = True,
 ) -> tuple[CheckpointInspection | None, list[CheckpointInspection], bool]:
     """Select the highest numerical valid checkpoint in ``checkpoints_root``.
 
@@ -639,6 +802,7 @@ def select_latest_valid_checkpoint(
             out_dir=out_dir,
             require_formal_approval_for_recovery=require_formal_approval_for_recovery,
             checkpoints_root=root,
+            check_abort_markers=check_abort_markers,
         )
         if insp.valid:
             return insp, rejected, True

@@ -250,13 +250,15 @@ def _concat_obs_np(obs_parts: list[dict[str, Any]]) -> dict[str, Any]:
     if all(p.get("_blank", False) for p in obs_parts):
         states = torch.from_numpy(np.concatenate([p["states"] for p in obs_parts], axis=0))
         n = int(states.shape[0])
-        blank = torch.zeros((n, 480, 640, 3), dtype=torch.uint8)
+        # Zero-allocation broadcast view for intermediate non-rendered substeps
+        # (never mutated in-place; obs_list[-1] always carries real rendered buffers).
+        blank = torch.zeros((1, 1, 1, 1), dtype=torch.uint8).expand(n, 480, 640, 3)
         descs: list[str] = []
         for p in obs_parts:
             descs.extend(p["task_descriptions"])
         return {
             "main_images": blank,
-            "wrist_images": blank.clone(),
+            "wrist_images": blank,
             "states": states,
             "task_descriptions": descs,
         }
@@ -336,6 +338,8 @@ class R2S2ROvenEnv(gym.Env):
         self.max_episode_steps = int(cfg.get("max_episode_steps", 1200))
         self.render_every_substep = bool(cfg.get("render_every_substep", False))
         self.headless_physics_only = bool(cfg.get("headless_physics_only", False))
+        self.gpu_review_postprocess = bool(cfg.get("gpu_review_postprocess", False))
+        self.batched_render = bool(cfg.get("batched_render", False))
         self.samples_per_pixel = int(cfg.get("samples_per_pixel", 16))
         self.task_prompt = str(cfg.get("task_prompt", DEFAULT_OVEN_PROMPT))
         self.video_cfg = cfg.get("video_cfg", {"save_video": False})
@@ -459,6 +463,8 @@ class R2S2ROvenEnv(gym.Env):
                 samples_per_pixel=self.samples_per_pixel,
                 horizon_steps=self.max_episode_steps,
             )
+            if hasattr(env, "base"):
+                env.base.gpu_review_postprocess = self.gpu_review_postprocess
             env.reset(seed=self.seed)
             return env
 
@@ -764,13 +770,100 @@ class R2S2ROvenEnv(gym.Env):
         wrist = _to_hwc_u8(imgs["wrist_image"])
         return third, wrist, state7
 
+    def _can_batch_capture_lanes(self, lane_indices: list[int]) -> bool:
+        if (
+            not self.batched_render
+            or self.headless_physics_only
+            or len(lane_indices) <= 1
+        ):
+            return False
+        for lane_i in lane_indices:
+            env_i = self.envs[lane_i]
+            if (
+                getattr(env_i, "renderer", None) is not None
+                or not getattr(env_i, "render_enabled", False)
+                or getattr(getattr(env_i, "workcell", None), "appearance", None) != "mesh"
+                or not hasattr(getattr(env_i, "base", None), "capture_review_cameras")
+                or not hasattr(getattr(env_i, "base", None), "readback_review_cameras_gpu")
+            ):
+                return False
+        return True
+
+    def _observe_lanes(
+        self, lane_indices: list[int], *, render_images: bool = True
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        if not lane_indices:
+            return []
+        if not render_images or not self._can_batch_capture_lanes(lane_indices):
+            return [
+                self._observe_lane(lane_i, render_images=render_images)
+                for lane_i in lane_indices
+            ]
+
+        from r2s2r.record.observation import eef_states
+
+        # Phase 1: submit every lane's RT camera captures asynchronously before
+        # any blocking GPU readback so SAPIEN overlaps ray tracing across lanes.
+        for lane_i in lane_indices:
+            self.envs[lane_i].base.capture_review_cameras()
+
+        # Phase 2: queue GPU float64 post-processing (base ACES->uint8 + backdrop/plate
+        # + subclass wrist luma->uint8) for every lane before host readback.
+        gpu_frames_per_lane = [
+            self.envs[lane_i].base.readback_review_cameras_gpu()
+            for lane_i in lane_indices
+        ]
+
+        # Phase 3: read back compact uint8 images, map logical camera keys, and apply
+        # strictly lane-local photometric DR (apply_photometric_dr slices raw[0]).
+        results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        apply_photo = None
+        for lane_i, raw_frames in zip(lane_indices, gpu_frames_per_lane):
+            env_i = self.envs[lane_i]
+            host_frames = {
+                name: (val.detach().cpu().numpy() if torch.is_tensor(val) else val)
+                for name, val in raw_frames.items()
+            }
+            imgs = {
+                key: host_frames[name]
+                for key, name in env_i.workcell.observation.cameras.items()
+            }
+            aug = self.active_visual_augs[lane_i]
+            if aug.get("mode", "nominal") != "nominal":
+                if apply_photo is None:
+                    from r2s2r.learn.f4r.failure_dr import apply_photometric_dr as apply_photo
+
+                imgs = apply_photo(imgs, aug)
+            third = _to_hwc_u8(imgs["image"])
+            wrist = _to_hwc_u8(imgs["wrist_image"])
+            state7 = np.asarray(eef_states(env_i.agent)[0], dtype=np.float32).reshape(-1)[:7].copy()
+            results.append((third, wrist, state7))
+        return results
+
     def _pack_obs(self, *, render_images: bool = True) -> dict[str, Any]:
-        mains, wrists, states = [], [], []
-        for i in range(self._num_envs):
-            m, w, s = self._observe_lane(i, render_images=render_images)
-            mains.append(m)
-            wrists.append(w)
-            states.append(s)
+        if not render_images:
+            from r2s2r.record.observation import eef_states
+
+            states = [
+                np.asarray(eef_states(self.envs[i].agent)[0], dtype=np.float32).reshape(-1)[:7].copy()
+                for i in range(self._num_envs)
+            ]
+            # Zero-allocation broadcast views for non-rendered intermediate ticks
+            # (never used for obs_list[-1], which always passes render_images=True).
+            blank = torch.zeros((1, 1, 1, 1), dtype=torch.uint8).expand(
+                self._num_envs, 480, 640, 3
+            )
+            return {
+                "main_images": blank,
+                "wrist_images": blank,
+                "states": torch.from_numpy(np.stack(states, axis=0)),
+                "task_descriptions": [self.task_prompt] * self._num_envs,
+            }
+
+        lane_obs = self._observe_lanes(list(range(self._num_envs)), render_images=True)
+        mains = [m for m, _, _ in lane_obs]
+        wrists = [w for _, w, _ in lane_obs]
+        states = [s for _, _, s in lane_obs]
         return {
             "main_images": torch.from_numpy(np.stack(mains, axis=0)),
             "wrist_images": torch.from_numpy(np.stack(wrists, axis=0)),
@@ -1022,7 +1115,8 @@ class R2S2ROvenEnv(gym.Env):
             }
             for lane_i in done_indices:
                 self._reset_lane(lane_i)
-                m, w, s = self._observe_lane(lane_i, render_images=True)
+            reset_obs = self._observe_lanes(done_indices, render_images=True)
+            for lane_i, (m, w, s) in zip(done_indices, reset_obs):
                 post_reset_obs["main_images"][lane_i] = torch.from_numpy(m)
                 post_reset_obs["wrist_images"][lane_i] = torch.from_numpy(w)
                 post_reset_obs["states"][lane_i] = torch.from_numpy(s)

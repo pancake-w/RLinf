@@ -1412,6 +1412,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         *,
         source_checkpoint_dir: str | Path | None = None,
         state_dict: dict[str, torch.Tensor] | None = None,
+        sentinel_filename: str = ".export_complete",
     ) -> Path:
         """Export a clean Gr00tN1d7 deployment checkpoint reloadable natively by serve_groot.py.
 
@@ -1422,11 +1423,12 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
 
         out_path = Path(out_dir).expanduser().resolve()
         out_path.mkdir(parents=True, exist_ok=True)
-        # Invalidate any pre-existing completion sentinel BEFORE writing so an
-        # interrupted overwrite can never leave a stale .export_complete marker.
-        sentinel_final = out_path / ".export_complete"
-        if sentinel_final.exists():
-            sentinel_final.unlink()
+        # Invalidate any pre-existing completion/staged sentinels BEFORE writing so an
+        # interrupted overwrite can never leave a stale marker looking complete.
+        sentinel_final = out_path / sentinel_filename
+        for old_marker in (out_path / ".export_complete", out_path / ".export_staged", sentinel_final):
+            if old_marker.exists():
+                old_marker.unlink()
         src_path = Path(source_checkpoint_dir or self.model_path).expanduser().resolve()
 
         raw_sd = state_dict if state_dict is not None else self.state_dict()
@@ -1490,7 +1492,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         import os
         import uuid
 
-        sentinel_tmp = out_path / ".export_complete.tmp"
+        sentinel_tmp = out_path / f"{sentinel_filename}.tmp"
         sentinel_tmp.write_text(
             json.dumps(
                 {
