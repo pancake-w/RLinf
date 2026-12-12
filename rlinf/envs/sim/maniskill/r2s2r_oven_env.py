@@ -32,8 +32,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import multiprocessing as mp
+import multiprocessing.connection as mp_conn
 import os
+import select
+import socket
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -42,7 +47,11 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.utils.logging import get_logger
+
 __all__ = ["R2S2ROvenEnv"]
+
+logger = get_logger()
 
 DEFAULT_OVEN_PROMPT = (
     "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
@@ -340,6 +349,8 @@ class R2S2ROvenEnv(gym.Env):
         self.total_physics_steps = 0
 
         self.subproc_workers = max(1, min(int(cfg.get("subproc_workers", 1)), self._num_envs))
+        self._subproc_timeout_s = float(cfg.get("subproc_timeout_s", 180.0))
+        self._subproc_init_timeout_s = float(cfg.get("subproc_init_timeout_s", 300.0))
         self._worker_procs: list[Any] = []
         self._worker_conns: list[Any] = []
         self._worker_slices: list[tuple[int, int]] = []
@@ -382,14 +393,17 @@ class R2S2ROvenEnv(gym.Env):
                     self._worker_procs.append(proc)
                     self._worker_conns.append(parent_conn)
                     self._worker_slices.append((start, start + cnt))
-                for w_idx, conn in enumerate(self._worker_conns):
-                    status, payload = conn.recv()
+                replies = self._exchange_with_workers(
+                    "ready", None, timeout_s=self._subproc_init_timeout_s
+                )
+                for w_idx, (status, payload) in enumerate(replies):
                     if status != "ready":
                         raise RuntimeError(
                             f"R2S2ROvenEnv subproc worker {w_idx} failed to initialize:\n{payload}"
                         )
             except BaseException:
-                self.close()
+                if self._worker_conns or self._worker_procs:
+                    self.close()
                 raise
             return
 
@@ -468,6 +482,210 @@ class R2S2ROvenEnv(gym.Env):
     def is_start(self, value: bool) -> None:
         self._is_start = bool(value)
 
+    @staticmethod
+    def _wake_parent_conns(conns: list[Any]) -> None:
+        """Unblock a caller stuck inside ``send()``/``recv()`` without closing its FD."""
+        for conn in conns:
+            try:
+                fd = conn.fileno()
+            except Exception:
+                continue
+            if fd is None or fd < 0:
+                continue
+            try:
+                dup_sock = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    dup_sock.shutdown(socket.SHUT_RDWR)
+                finally:
+                    dup_sock.close()
+            except Exception:
+                pass
+
+    def _force_kill_workers(
+        self, *, close_conns: bool = True, grace_s: float = 2.0
+    ) -> list[int]:
+        """Skip graceful handshake; TERM all workers -> shared grace -> KILL survivors."""
+        procs = list(self._worker_procs)
+        conns = list(self._worker_conns)
+
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+
+        grace_deadline = time.monotonic() + max(0.0, float(grace_s))
+        while time.monotonic() < grace_deadline:
+            if not any(proc.is_alive() for proc in procs):
+                break
+            time.sleep(0.05)
+
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    proc.kill()
+            except Exception:
+                pass
+
+        join_deadline = time.monotonic() + 2.0
+        for proc in procs:
+            try:
+                rem = max(0.05, join_deadline - time.monotonic())
+                proc.join(timeout=min(1.0, rem))
+            except Exception:
+                pass
+
+        survivors = [
+            int(proc.pid)
+            for proc in procs
+            if proc.is_alive() and proc.pid is not None
+        ]
+        self._wake_parent_conns(conns)
+
+        if close_conns:
+            for conn in conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._worker_conns.clear()
+            self._worker_procs.clear()
+            self._worker_slices.clear()
+        return survivors
+
+    def _exchange_with_workers(
+        self,
+        op: str,
+        cmds: list[tuple[str, Any]] | None,
+        *,
+        timeout_s: float,
+    ) -> list[tuple[str, Any]]:
+        """Run a complete dispatch + readiness-order receive exchange under one monotonic watchdog.
+
+        An independent ``threading.Timer`` bounds the entire operation (including
+        blocked ``send()`` or mid-frame stalled ``recv()`` calls where ``poll()``
+        already returned True). On expiration, logs ``SAPIEN_SUBPROC_TIMEOUT``
+        BEFORE teardown, escalates TERM -> shared 2s grace -> KILL, wakes blocked
+        parent pipes, and raises ``TimeoutError``.
+        """
+        conns = list(self._worker_conns)
+        if not conns:
+            raise RuntimeError(
+                f"R2S2ROvenEnv subproc workers are not active during op={op}"
+            )
+        n_workers = len(conns)
+        if cmds is not None and len(cmds) != n_workers:
+            raise ValueError(
+                f"Expected {n_workers} worker commands for op={op}, got {len(cmds)}"
+            )
+
+        effective_timeout = max(0.05, float(timeout_s))
+        t0 = time.monotonic()
+        deadline = t0 + effective_timeout
+        worker_pids = [proc.pid for proc in self._worker_procs]
+
+        state_lock = threading.Lock()
+        completed_event = threading.Event()
+        timed_out_event = threading.Event()
+        teardown_done = threading.Event()
+        pending_workers: set[int] = set(range(n_workers))
+        timeout_info: dict[str, Any] = {}
+
+        def _on_timeout() -> None:
+            with state_lock:
+                if completed_event.is_set():
+                    return
+                timed_out_event.set()
+                pending_idx = sorted(pending_workers)
+            elapsed = time.monotonic() - t0
+            pending_desc = [
+                f"w{idx}(pid={worker_pids[idx] if idx < len(worker_pids) else None})"
+                for idx in pending_idx
+            ]
+            all_desc = [f"w{idx}(pid={pid})" for idx, pid in enumerate(worker_pids)]
+            pre_msg = (
+                f"SAPIEN_SUBPROC_TIMEOUT op={op} elapsed_s={elapsed:.2f} "
+                f"timeout_s={effective_timeout:.2f} "
+                f"pending=[{', '.join(pending_desc)}] "
+                f"all_workers=[{', '.join(all_desc)}]"
+            )
+            logger.error(pre_msg)
+            survivors = self._force_kill_workers(close_conns=False, grace_s=2.0)
+            if survivors:
+                surv_msg = (
+                    f"SAPIEN_SUBPROC_SURVIVORS op={op} surviving_pids={survivors} "
+                    "(relaunch must remain blocked while surviving PIDs own the GPU)"
+                )
+                logger.error(surv_msg)
+                timeout_info["msg"] = f"{pre_msg}; surviving_pids={survivors}"
+            else:
+                timeout_info["msg"] = pre_msg
+            teardown_done.set()
+
+        watchdog = threading.Timer(effective_timeout, _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+
+        conn_to_idx = {conn: idx for idx, conn in enumerate(conns)}
+        results: list[tuple[str, Any] | None] = [None] * n_workers
+        caught_exc: BaseException | None = None
+        try:
+            if cmds is not None:
+                for conn, cmd in zip(conns, cmds):
+                    if timed_out_event.is_set():
+                        break
+                    conn.send(cmd)
+
+            remaining_conns = list(conns)
+            while remaining_conns and not timed_out_event.is_set():
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    time.sleep(0.02)
+                    continue
+                ready = mp_conn.wait(
+                    remaining_conns, timeout=min(0.25, max(0.01, rem_s))
+                )
+                for r_conn in ready:
+                    if timed_out_event.is_set():
+                        break
+                    w_idx = conn_to_idx[r_conn]
+                    reply = r_conn.recv()
+                    results[w_idx] = reply
+                    remaining_conns.remove(r_conn)
+                    with state_lock:
+                        pending_workers.discard(w_idx)
+        except BaseException as exc:
+            caught_exc = exc
+        finally:
+            with state_lock:
+                if not timed_out_event.is_set():
+                    completed_event.set()
+            watchdog.cancel()
+
+        if timed_out_event.is_set():
+            teardown_done.wait(timeout=15.0)
+            for conn in conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._worker_conns.clear()
+            self._worker_procs.clear()
+            self._worker_slices.clear()
+            raise TimeoutError(
+                timeout_info.get(
+                    "msg",
+                    f"SAPIEN_SUBPROC_TIMEOUT op={op} timeout_s={effective_timeout:.2f}",
+                )
+            ) from None
+
+        if caught_exc is not None:
+            raise caught_exc
+
+        assert all(item is not None for item in results)
+        return results  # type: ignore[return-value]
+
     def update_reset_state_ids(self) -> None:
         """Called by RLinf env_worker.finish_rollout() at each PPO update boundary.
 
@@ -476,10 +694,11 @@ class R2S2ROvenEnv(gym.Env):
         288-tick update boundaries cleanly.
         """
         if self._worker_conns:
-            for conn in self._worker_conns:
-                conn.send(("update_reset_state_ids", None))
-            for w_idx, conn in enumerate(self._worker_conns):
-                status, payload = conn.recv()
+            cmds = [("update_reset_state_ids", None)] * len(self._worker_conns)
+            replies = self._exchange_with_workers(
+                "update_reset_state_ids", cmds, timeout_s=self._subproc_timeout_s
+            )
+            for w_idx, (status, payload) in enumerate(replies):
                 if status != "ok":
                     raise RuntimeError(
                         f"R2S2ROvenEnv subproc worker {w_idx} error in update_reset_state_ids:\n{payload}"
@@ -570,7 +789,8 @@ class R2S2ROvenEnv(gym.Env):
             if isinstance(options, dict) and "env_idx" in options:
                 idx_raw = options["env_idx"]
                 idx_list = [int(i) for i in (idx_raw.tolist() if isinstance(idx_raw, torch.Tensor) else list(idx_raw))]
-            for w_idx, ((start, end), conn) in enumerate(zip(self._worker_slices, self._worker_conns)):
+            cmds: list[tuple[str, Any]] = []
+            for w_idx, (start, end) in enumerate(self._worker_slices):
                 if idx_list is not None:
                     local_lanes: list[int] = []
                     local_seeds: list[int | None] = []
@@ -595,11 +815,13 @@ class R2S2ROvenEnv(gym.Env):
                     else:
                         w_seed = None
                     w_opts = None
-                conn.send(("reset", (w_seed, w_opts)))
+                cmds.append(("reset", (w_seed, w_opts)))
 
+            replies = self._exchange_with_workers(
+                "reset", cmds, timeout_s=self._subproc_timeout_s
+            )
             obs_parts, info_parts, elapsed_parts = [], [], []
-            for w_idx, conn in enumerate(self._worker_conns):
-                status, payload = conn.recv()
+            for w_idx, (status, payload) in enumerate(replies):
                 if status != "ok":
                     raise RuntimeError(
                         f"R2S2ROvenEnv subproc worker {w_idx} error in reset:\n{payload}"
@@ -681,11 +903,15 @@ class R2S2ROvenEnv(gym.Env):
                 f"Expected chunk_actions shape [{self._num_envs}, K, 7], got {actions_np.shape}"
             )
         if self._worker_conns:
-            for (start, end), conn in zip(self._worker_slices, self._worker_conns):
-                conn.send(("chunk_step", np.ascontiguousarray(actions_np[start:end])))
+            cmds = [
+                ("chunk_step", np.ascontiguousarray(actions_np[start:end]))
+                for start, end in self._worker_slices
+            ]
+            replies = self._exchange_with_workers(
+                "chunk_step", cmds, timeout_s=self._subproc_timeout_s
+            )
             w_results = []
-            for w_idx, conn in enumerate(self._worker_conns):
-                status, payload = conn.recv()
+            for w_idx, (status, payload) in enumerate(replies):
                 if status != "ok":
                     raise RuntimeError(
                         f"R2S2ROvenEnv subproc worker {w_idx} error in chunk_step:\n{payload}"
@@ -820,33 +1046,81 @@ class R2S2ROvenEnv(gym.Env):
         )
 
     def close(self) -> None:
-        if self._worker_conns:
-            for conn in self._worker_conns:
+        if self._worker_conns or self._worker_procs:
+            conns = list(self._worker_conns)
+            procs = list(self._worker_procs)
+            # Non-blocking, deadline-bounded graceful close handshake: never block in
+            # conn.send() even if a peer stops reading AND another process holds an
+            # extra duplicate of the peer FD open.
+            send_deadline = time.monotonic() + 1.5
+            send_timed_out = False
+            for conn in conns:
+                rem = send_deadline - time.monotonic()
+                if rem <= 0.0:
+                    send_timed_out = True
+                    break
+                fd = -1
                 try:
-                    conn.send(("close", None))
+                    fd = conn.fileno()
                 except Exception:
-                    pass
-            for conn in self._worker_conns:
-                try:
-                    if conn.poll(5.0):
-                        conn.recv()
-                except Exception:
-                    pass
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            for proc in self._worker_procs:
-                try:
-                    proc.join(timeout=5.0)
-                    if proc.is_alive():
-                        proc.terminate()
-                        proc.join(timeout=2.0)
-                except Exception:
-                    pass
-            self._worker_conns.clear()
-            self._worker_procs.clear()
-            self._worker_slices.clear()
+                    fd = -1
+                if fd >= 0:
+                    try:
+                        _, writable, _ = select.select([], [fd], [], rem)
+                    except Exception:
+                        writable = []
+                    if not writable:
+                        send_timed_out = True
+                        break
+                    prev_blocking = os.get_blocking(fd)
+                    try:
+                        os.set_blocking(fd, False)
+                        conn.send(("close", None))
+                    except BlockingIOError:
+                        send_timed_out = True
+                        break
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            os.set_blocking(fd, prev_blocking)
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        conn.send(("close", None))
+                    except Exception:
+                        pass
+
+            if not send_timed_out:
+                join_deadline = time.monotonic() + 3.5
+                while time.monotonic() < join_deadline:
+                    if not any(proc.is_alive() for proc in procs):
+                        break
+                    time.sleep(0.05)
+
+            if send_timed_out or any(proc.is_alive() for proc in procs):
+                survivors = self._force_kill_workers(close_conns=True, grace_s=2.0)
+                if survivors:
+                    surv_msg = (
+                        f"SAPIEN_SUBPROC_SURVIVORS op=close surviving_pids={survivors} "
+                        "(relaunch must remain blocked while surviving PIDs own the GPU)"
+                    )
+                    logger.error(surv_msg)
+            else:
+                for conn in conns:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                for proc in procs:
+                    try:
+                        proc.join(timeout=0.5)
+                    except Exception:
+                        pass
+                self._worker_conns.clear()
+                self._worker_procs.clear()
+                self._worker_slices.clear()
             return
         for env_i in self.envs:
             try:

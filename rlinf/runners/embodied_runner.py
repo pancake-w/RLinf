@@ -28,7 +28,16 @@ from rlinf.data.schema.embodied_trajectory import (
 )
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
+from rlinf.utils.checkpoint import (
+    inspect_checkpoint_dir,
+    is_formal_checkpoint_step,
+    is_valid_checkpoint_approval,
+    parse_global_step_from_checkpoint_path,
+    parse_recovery_marker,
+    preceding_formal_step,
+    read_deploy_export_sentinel,
+    validate_dcp_checkpoint,
+)
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
@@ -191,11 +200,23 @@ class EmbodiedRunner:
 
         self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
         self._resumed_from_dir = str(resume_dir)
+        self._resumed_checkpoint_inspection = None
+        self._active_formal_lineage = {}
         self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
         assert os.path.exists(actor_checkpoint_path), (
             f"resume_dir {actor_checkpoint_path} does not exist."
         )
+        if self._strict_checkpoint_validation_enabled(resume_dir):
+            insp = self._inspect_resume_checkpoint(resume_dir)
+            if not insp.valid:
+                raise RuntimeError(
+                    f"Refusing to resume from invalid checkpoint {resume_dir}: {insp.reason}"
+                )
+            self._resumed_checkpoint_inspection = insp
+            self._record_resumed_formal_lineage(insp)
+            if insp.kind == "recovery" and insp.recovery_meta:
+                self._restore_guard_state_from_recovery_meta(insp.recovery_meta)
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
     def update_rollout_weights(self):
@@ -319,8 +340,105 @@ class EmbodiedRunner:
         training_metrics = [result.get("training_metrics", {}) for result in results]
         return rollout_metrics, training_metrics
 
-    def _maybe_eval_and_checkpoint(self, step: int) -> dict:
-        run_val, save_model, _ = check_progress(
+    def _checkpoints_root(self):
+        from pathlib import Path
+
+        return (
+            Path(str(self.cfg.runner.logger.log_path))
+            / str(self.cfg.runner.logger.experiment_name)
+            / "checkpoints"
+        )
+
+    def _strict_checkpoint_validation_enabled(self, resume_dir: str | os.PathLike[str]) -> bool:
+        from pathlib import Path
+
+        if bool(self.cfg.runner.get("hold_after_save_for_approval", False)):
+            return True
+        if int(self.cfg.runner.get("recovery_save_interval", -1) or -1) > 0:
+            return True
+        actor_dir = Path(resume_dir) / "actor"
+        return (actor_dir / ".recovery_complete").is_file() or (
+            actor_dir / "deploy_gr00t"
+        ).is_dir()
+
+    def _inspect_resume_checkpoint(self, resume_dir: str | os.PathLike[str]):
+        from pathlib import Path
+
+        resume_path = Path(resume_dir)
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        hold_enabled = bool(self.cfg.runner.get("hold_after_save_for_approval", False))
+        ckpts_root = (
+            resume_path.parent
+            if resume_path.parent.is_dir()
+            else self._checkpoints_root()
+        )
+        return inspect_checkpoint_dir(
+            resume_path,
+            save_interval=save_interval,
+            max_steps=int(self.max_steps),
+            out_dir=out_dir,
+            require_formal_approval_for_recovery=hold_enabled,
+            checkpoints_root=ckpts_root,
+        )
+
+    def _record_resumed_formal_lineage(self, insp) -> None:
+        from pathlib import Path
+
+        lineage = getattr(self, "_active_formal_lineage", None)
+        if lineage is None:
+            lineage = {}
+            self._active_formal_lineage = lineage
+
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        if insp.kind == "formal" and insp.export_id:
+            dest_same_step = self._checkpoints_root() / f"global_step_{insp.step}"
+            if dest_same_step.is_dir() and dest_same_step.resolve() != insp.path.resolve():
+                dest_ok, dest_eid, _ = read_deploy_export_sentinel(
+                    dest_same_step / "actor" / "deploy_gr00t"
+                )
+                if dest_ok and dest_eid and dest_eid != insp.export_id:
+                    raise RuntimeError(
+                        f"Cross-tree formal checkpoint collision at step {insp.step}: "
+                        f"loaded {insp.path} (export_id={insp.export_id!r}) conflicts with "
+                        f"destination {dest_same_step} (export_id={dest_eid!r})"
+                    )
+            lineage[int(insp.step)] = (str(insp.path.resolve()), str(insp.export_id))
+        elif insp.kind == "recovery" and insp.recovery_meta:
+            p_step = insp.recovery_meta.get("parent_formal_step")
+            p_eid = insp.recovery_meta.get("parent_formal_export_id")
+            if type(p_step) is int and p_step > 0 and isinstance(p_eid, str) and p_eid:
+                parent_path = insp.path.parent / f"global_step_{p_step}"
+                lineage[p_step] = (str(parent_path.resolve()), p_eid)
+        elif insp.kind == "formal_off_interval":
+            p_step = preceding_formal_step(insp.step, save_interval)
+            if p_step > 0:
+                parent_path = insp.path.parent / f"global_step_{p_step}"
+                p_ok, p_eid, _ = read_deploy_export_sentinel(
+                    parent_path / "actor" / "deploy_gr00t"
+                )
+                if p_ok and p_eid:
+                    lineage[p_step] = (str(parent_path.resolve()), p_eid)
+
+    def _restore_guard_state_from_recovery_meta(self, recovery_meta: dict) -> None:
+        guard_state = recovery_meta.get("guard_state")
+        if not isinstance(guard_state, dict):
+            raise RuntimeError(
+                f"Recovery checkpoint marker missing mandatory guard_state: {recovery_meta!r}"
+            )
+        self._guard_block_updates = int(guard_state["block_updates"])
+        self._guard_block_completions = float(guard_state["block_completions"])
+        self._guard_block_successes = float(guard_state["block_successes"])
+        self.logger.info(
+            "[RECOVERY_RESUME] Restored progress-guard state from recovery marker: "
+            "block_updates=%d block_completions=%.1f block_successes=%.1f",
+            self._guard_block_updates,
+            self._guard_block_completions,
+            self._guard_block_successes,
+        )
+
+    def _maybe_eval(self, step: int) -> dict:
+        run_val, _, _ = check_progress(
             self.global_step,
             self.max_steps,
             self.cfg.runner.val_check_interval,
@@ -337,12 +455,43 @@ class EmbodiedRunner:
                 eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
                 self.metric_logger.log(data=eval_metrics, step=step)
 
+        return eval_metrics
+
+    def _should_save_recovery_checkpoint(self, step_now: int) -> bool:
+        recovery_interval = int(self.cfg.runner.get("recovery_save_interval", -1) or -1)
+        if recovery_interval <= 0 or step_now <= 0:
+            return False
+        if step_now % recovery_interval != 0:
+            return False
+        if int(self.max_steps) > 0 and step_now >= int(self.max_steps):
+            return False
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        if is_formal_checkpoint_step(step_now, save_interval, int(self.max_steps)):
+            return False
+        return True
+
+    def _maybe_checkpoint(self) -> None:
+        """Save formal or rolling DCP recovery checkpoint STRICTLY AFTER step guards pass."""
+        _, save_model, _ = check_progress(
+            self.global_step,
+            self.max_steps,
+            self.cfg.runner.val_check_interval,
+            self.cfg.runner.save_interval,
+            1.0,
+            run_time_exceeded=False,
+        )
+
         self._last_saved_step = None
 
         if save_model:
             self._save_checkpoint()
             self._last_saved_step = int(self.global_step)
+        elif self._should_save_recovery_checkpoint(int(self.global_step)):
+            self._save_recovery_checkpoint()
 
+    def _maybe_eval_and_checkpoint(self, step: int) -> dict:
+        eval_metrics = self._maybe_eval(step)
+        self._maybe_checkpoint()
         return eval_metrics
 
     def _write_atomic_runner_json(self, filename: str, payload: dict) -> str:
@@ -476,20 +625,10 @@ class EmbodiedRunner:
     def _is_valid_checkpoint_approval(
         data: object, expected_step: int, expected_export_id: str
     ) -> bool:
-        return (
-            isinstance(data, dict)
-            and type(data.get("step")) is int
-            and data.get("step") == int(expected_step)
-            and isinstance(expected_export_id, str)
-            and bool(expected_export_id)
-            and isinstance(data.get("export_id"), str)
-            and data.get("export_id") == expected_export_id
-            and data.get("gate_continue_pass") is True
-            and data.get("astra_verdict") == "GO"
-        )
+        return is_valid_checkpoint_approval(data, expected_step, expected_export_id)
 
     def _reconcile_resume_hold_and_pause(self) -> bool:
-        """Enforce pending PAUSE_REASON, ABORT, or checkpoint approval BEFORE any resumed rollout.
+        """Enforce pending PAUSE_REASON, ABORT, recovery validation, or formal approval BEFORE any resumed rollout.
 
         Returns True to proceed with training loop, False to abort cleanly.
         """
@@ -503,12 +642,25 @@ class EmbodiedRunner:
                 f"{pause_path} ({pause_path.read_text().strip()})"
             )
 
-        if int(self.global_step) <= 0 or not bool(
+        step_now = int(self.global_step)
+        resumed_dir = getattr(self, "_resumed_from_dir", None)
+        resumed_insp = None
+        if step_now > 0 and resumed_dir and self._strict_checkpoint_validation_enabled(resumed_dir):
+            resumed_insp = self._inspect_resume_checkpoint(resumed_dir)
+            if not resumed_insp.valid:
+                raise RuntimeError(
+                    f"Refusing to resume from invalid checkpoint {resumed_dir}: "
+                    f"{resumed_insp.reason}"
+                )
+            self._resumed_checkpoint_inspection = resumed_insp
+            if resumed_insp.kind == "recovery" and resumed_insp.recovery_meta:
+                self._restore_guard_state_from_recovery_meta(resumed_insp.recovery_meta)
+
+        if step_now <= 0 or not bool(
             self.cfg.runner.get("hold_after_save_for_approval", False)
         ):
             return True
 
-        step_now = int(self.global_step)
         abort_path = out_dir / f"ABORT_step_{step_now}.json"
         if abort_path.is_file():
             self.logger.warning(
@@ -518,11 +670,27 @@ class EmbodiedRunner:
             )
             return False
 
+        if resumed_insp is not None and resumed_insp.kind == "recovery":
+            self.logger.info(
+                "[RECOVERY_RESUME] Resuming from verified recovery checkpoint at step %d "
+                "(parent_formal_step=%s). Proceeding into step %d without approval hold.",
+                step_now,
+                (resumed_insp.recovery_meta or {}).get("parent_formal_step"),
+                step_now + 1,
+            )
+            return True
+
         save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
         await_path = out_dir / f"AWAITING_APPROVAL_step_{step_now}.json"
+        await_final_path = out_dir / f"AWAITING_FINAL_AUDIT_step_{step_now}.json"
         at_checkpoint_boundary = (
-            (save_interval > 0 and step_now % save_interval == 0)
+            is_formal_checkpoint_step(step_now, save_interval, int(self.max_steps))
+            or (
+                resumed_insp is not None
+                and resumed_insp.kind in ("formal", "formal_off_interval")
+            )
             or await_path.is_file()
+            or await_final_path.is_file()
         )
         if at_checkpoint_boundary:
             self._last_saved_step = step_now
@@ -870,7 +1038,7 @@ class EmbodiedRunner:
                         env_bootstrap_handle.wait()
 
                 self.global_step += 1
-                eval_metrics = self._maybe_eval_and_checkpoint(_step)
+                eval_metrics = self._maybe_eval(_step)
 
             if profiled_step is not None:
                 self._close_profiling_window(profiled_step)
@@ -887,6 +1055,7 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
+            self._maybe_checkpoint()
             if not self._maybe_hold_for_checkpoint_approval():
                 break
 
@@ -983,7 +1152,7 @@ class EmbodiedRunner:
                     env_bootstrap_handle.wait()
 
                 self.global_step += 1
-                eval_metrics = self._maybe_eval_and_checkpoint(_step)
+                eval_metrics = self._maybe_eval(_step)
 
             if profiled_step is not None:
                 self._close_profiling_window(profiled_step)
@@ -1000,6 +1169,7 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
+            self._maybe_checkpoint()
             if not self._maybe_hold_for_checkpoint_approval():
                 break
 
@@ -1033,15 +1203,269 @@ class EmbodiedRunner:
         self._finish_run()
 
     def _save_checkpoint(self):
+        from pathlib import Path
+        import shutil
+
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base_output_dir = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
             f"checkpoints/global_step_{self.global_step}",
         )
-        actor_save_path = os.path.join(base_output_dir, "actor")
-        os.makedirs(actor_save_path, exist_ok=True)
-        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
+        actor_save_path = Path(base_output_dir) / "actor"
+        actor_save_path.mkdir(parents=True, exist_ok=True)
+        # Invalidate completion sentinels and stale DCP state BEFORE writing new shards
+        # so an interrupted re-export can never leave a previous export looking complete.
+        for stale_marker in (
+            actor_save_path / ".recovery_complete",
+            actor_save_path / "deploy_gr00t" / ".export_complete",
+        ):
+            if stale_marker.exists():
+                stale_marker.unlink()
+        stale_dcp = actor_save_path / "dcp_checkpoint"
+        if stale_dcp.exists():
+            shutil.rmtree(stale_dcp)
+        self.actor.save_checkpoint(str(actor_save_path), self.global_step).wait()
+        dep_ok, fresh_eid, _ = read_deploy_export_sentinel(
+            actor_save_path / "deploy_gr00t"
+        )
+        if dep_ok and fresh_eid:
+            import json
+
+            step_now = int(self.global_step)
+            save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+            parent_step = preceding_formal_step(step_now, save_interval)
+            parent_eid = None
+            if parent_step > 0:
+                try:
+                    parent_eid = self._resolve_parent_formal_export_id(
+                        self._checkpoints_root(), parent_step
+                    )
+                except RuntimeError:
+                    # Off-interval final exports MUST record parent lineage if a formal
+                    # boundary preceded them; scheduled interval boundaries tolerate
+                    # single-segment runs resumed externally without older ancestors.
+                    if save_interval > 0 and step_now % save_interval != 0:
+                        raise
+            sentinel_path = actor_save_path / "deploy_gr00t" / ".export_complete"
+            meta = json.loads(sentinel_path.read_text())
+            meta["step"] = step_now
+            meta["parent_formal_step"] = int(parent_step)
+            meta["parent_formal_export_id"] = parent_eid
+            tmp_sentinel = sentinel_path.with_name(".export_complete.tmp")
+            tmp_sentinel.write_text(json.dumps(meta, indent=2) + "\n")
+            os.replace(tmp_sentinel, sentinel_path)
+
+            lineage = getattr(self, "_active_formal_lineage", None)
+            if lineage is None:
+                lineage = {}
+                self._active_formal_lineage = lineage
+            lineage[step_now] = (
+                str(Path(base_output_dir).resolve()),
+                fresh_eid,
+            )
+
+    def _resolve_parent_formal_export_id(
+        self, ckpts_dir, parent_step: int
+    ) -> str | None:
+        import json
+        from pathlib import Path
+
+        if parent_step <= 0:
+            return None
+
+        dest_parent = Path(ckpts_dir) / f"global_step_{parent_step}"
+        lineage = getattr(self, "_active_formal_lineage", None) or {}
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        out_dir = Path(str(self.cfg.runner.logger.log_path))
+        resolved_eid: str | None = None
+
+        # Run the selector's FULL formal-parent validation (including DCP metadata +
+        # shard extent verification, NOT just the deploy sentinel!) so any published
+        # recovery checkpoint is guaranteed selectable by AUTO_RESUME on restart.
+        dest_insp = inspect_checkpoint_dir(
+            dest_parent,
+            save_interval=save_interval,
+            max_steps=int(self.max_steps),
+            out_dir=out_dir,
+            require_formal_approval_for_recovery=False,
+            checkpoints_root=Path(ckpts_dir),
+        )
+        if not dest_insp.valid or dest_insp.kind != "formal" or not dest_insp.export_id:
+            raise RuntimeError(
+                f"Cannot publish recovery/off-interval checkpoint after formal step {parent_step}: "
+                f"destination tree missing valid preceding formal checkpoint at {dest_parent} "
+                f"({dest_insp.reason}); keep complete formal checkpoints inside the same run directory"
+            )
+        dest_eid = dest_insp.export_id
+
+        if parent_step in lineage:
+            loaded_path_str, loaded_eid = lineage[parent_step]
+            loaded_path = Path(loaded_path_str)
+            loaded_insp = inspect_checkpoint_dir(
+                loaded_path,
+                save_interval=save_interval,
+                max_steps=int(self.max_steps),
+                out_dir=out_dir,
+                require_formal_approval_for_recovery=False,
+                checkpoints_root=loaded_path.parent,
+            )
+            if not loaded_insp.valid or loaded_insp.export_id != loaded_eid:
+                raise RuntimeError(
+                    f"Loaded formal ancestor step {parent_step} at {loaded_path} changed or "
+                    f"became invalid (expected export_id={loaded_eid!r}, got {loaded_insp.export_id!r}: {loaded_insp.reason})"
+                )
+            if dest_eid != loaded_eid:
+                raise RuntimeError(
+                    f"Refusing to stamp checkpoint with mismatched destination formal step "
+                    f"{parent_step}: loaded {loaded_path} (export_id={loaded_eid!r}) vs "
+                    f"destination {dest_parent} (export_id={dest_eid!r})"
+                )
+            resolved_eid = loaded_eid
+        else:
+            resolved_eid = dest_eid
+
+        if bool(self.cfg.runner.get("hold_after_save_for_approval", False)):
+            out_dir = Path(str(self.cfg.runner.logger.log_path))
+            abort_path = out_dir / f"ABORT_step_{parent_step}.json"
+            if abort_path.is_file():
+                raise RuntimeError(
+                    f"Cannot publish recovery checkpoint after aborted formal step {parent_step}: {abort_path}"
+                )
+            approve_path = out_dir / f"APPROVED_step_{parent_step}.json"
+            if not approve_path.is_file():
+                raise RuntimeError(
+                    f"Cannot publish recovery checkpoint after unapproved formal step {parent_step}: "
+                    f"missing {approve_path}"
+                )
+            approve_data = json.loads(approve_path.read_text())
+            if not is_valid_checkpoint_approval(approve_data, parent_step, resolved_eid):
+                raise RuntimeError(
+                    f"Cannot publish recovery checkpoint: {approve_path} does not match "
+                    f"loaded formal step {parent_step} export_id={resolved_eid!r}"
+                )
+        return resolved_eid
+
+    def _save_recovery_checkpoint(self) -> None:
+        import json
+        from pathlib import Path
+        import shutil
+
+        step_now = int(self.global_step)
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        if is_formal_checkpoint_step(step_now, save_interval, int(self.max_steps)):
+            raise RuntimeError(
+                f"Refusing to write recovery checkpoint on formal boundary step {step_now}"
+            )
+
+        ckpts_dir = self._checkpoints_root()
+        ckpt_dir = ckpts_dir / f"global_step_{step_now}"
+        actor_dir = ckpt_dir / "actor"
+        # Protect any pre-existing formal deploy export at this path from being clobbered
+        # or left certifying replaced DCP weights.
+        if (actor_dir / "deploy_gr00t").exists():
+            raise RuntimeError(
+                f"Refusing to overwrite existing formal deploy_gr00t generation at "
+                f"{actor_dir} with a recovery checkpoint at step {step_now}"
+            )
+        # Validate preceding formal lineage in the destination tree BEFORE writing DCP
+        # so an un-resumable cross-tree recovery checkpoint is never even written to disk.
+        parent_step = preceding_formal_step(step_now, save_interval)
+        parent_eid = self._resolve_parent_formal_export_id(ckpts_dir, parent_step)
+        actor_dir.mkdir(parents=True, exist_ok=True)
+
+        # Invalidate any prior marker & stale DCP shards BEFORE writing the new generation.
+        marker_path = actor_dir / ".recovery_complete"
+        if marker_path.exists():
+            marker_path.unlink()
+        stale_dcp = actor_dir / "dcp_checkpoint"
+        if stale_dcp.exists():
+            shutil.rmtree(stale_dcp)
+
+        self.logger.info(
+            "[RECOVERY_SAVE] Saving DCP-only recovery checkpoint at step %d -> %s",
+            step_now,
+            actor_dir,
+        )
+        t0 = time.monotonic()
+        self.actor.save_checkpoint(
+            str(actor_dir),
+            step_now,
+            export_deploy=False,
+            save_full_model_weights=False,
+        ).wait()
+
+        dcp_ok, dcp_reason = validate_dcp_checkpoint(actor_dir / "dcp_checkpoint")
+        if not dcp_ok:
+            raise RuntimeError(
+                f"Recovery checkpoint at step {step_now} failed DCP validation: {dcp_reason}"
+            )
+
+        # Re-verify parent lineage immediately before committing the recovery marker.
+        parent_eid = self._resolve_parent_formal_export_id(ckpts_dir, parent_step)
+
+        marker_payload = {
+            "step": step_now,
+            "recovery_only": True,
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "parent_formal_step": int(parent_step),
+            "parent_formal_export_id": parent_eid,
+            "guard_state": {
+                "block_updates": int(getattr(self, "_guard_block_updates", 0)),
+                "block_completions": float(
+                    getattr(self, "_guard_block_completions", 0.0)
+                ),
+                "block_successes": float(getattr(self, "_guard_block_successes", 0.0)),
+            },
+        }
+        tmp_marker = actor_dir / ".recovery_complete.tmp"
+        tmp_marker.write_text(json.dumps(marker_payload, indent=2) + "\n")
+        os.replace(tmp_marker, marker_path)
+        elapsed = time.monotonic() - t0
+        self.logger.info(
+            "[RECOVERY_SAVE] Committed step %d (.recovery_complete written in %.1fs, "
+            "parent_formal=%d export_id=%s).",
+            step_now,
+            elapsed,
+            parent_step,
+            parent_eid,
+        )
+        self._prune_older_recovery_checkpoints(ckpts_dir, current_step=step_now)
+
+    def _prune_older_recovery_checkpoints(self, ckpts_dir, *, current_step: int) -> None:
+        from pathlib import Path
+        import shutil
+
+        root = Path(ckpts_dir)
+        if not root.is_dir():
+            return
+        save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
+        max_steps = int(self.max_steps)
+
+        for cand in sorted(root.iterdir()):
+            if not cand.is_dir():
+                continue
+            try:
+                cand_step = parse_global_step_from_checkpoint_path(cand)
+            except ValueError:
+                continue
+            if cand_step >= int(current_step):
+                continue
+            # Never prune scheduled formal or final checkpoints, even if a stray
+            # .recovery_complete marker is present.
+            if is_formal_checkpoint_step(cand_step, save_interval, max_steps):
+                continue
+            if (cand / "actor" / "deploy_gr00t" / ".export_complete").exists():
+                continue
+            rec_ok, _, _ = parse_recovery_marker(cand / "actor", expected_step=cand_step)
+            if not rec_ok:
+                continue
+            shutil.rmtree(cand)
+            self.logger.info(
+                "[RECOVERY_PRUNE] Pruned superseded recovery checkpoint %s after step %d committed.",
+                cand,
+                current_step,
+            )
 
     def set_max_steps(self):
         self.num_steps_per_epoch = 1

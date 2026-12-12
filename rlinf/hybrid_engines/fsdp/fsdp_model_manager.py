@@ -387,13 +387,22 @@ class FSDPModelManager:
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
 
-    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+    def save_checkpoint(
+        self,
+        save_path: str,
+        step: int = 0,
+        save_full_model_weights: bool | None = None,
+    ) -> None:
         """
         Save checkpoint to local path.
         Every rank will save its own model and optim shard.
 
         Args:
             save_path: the directory to save checkpoint.
+            step: global training step.
+            save_full_model_weights: optional per-save override for
+                ``fsdp_config.save_full_model_weights`` (e.g. ``False`` for
+                fast DCP-only rolling recovery checkpoints).
         """
         restore_weight_offload = self.is_weight_offloaded
         restore_optimizer_offload = self.is_optimizer_offloaded
@@ -403,14 +412,17 @@ class FSDPModelManager:
         if restore_optimizer_offload:
             self.load_optimizer(self.device)
 
+        effective_save_full = (
+            self._cfg.fsdp_config.get("save_full_model_weights", True)
+            if save_full_model_weights is None
+            else bool(save_full_model_weights)
+        )
         self._strategy.save_checkpoint(
             self.model,
             self.optimizer,
             self.lr_scheduler,
             save_path,
-            save_full_model_weights=self._cfg.fsdp_config.get(
-                "save_full_model_weights", True
-            ),
+            save_full_model_weights=effective_save_full,
         )
 
         if restore_weight_offload:

@@ -234,17 +234,28 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         del full_sd
         gc.collect()
 
-    def save_checkpoint(self, save_base_path, step):
+    def save_checkpoint(
+        self,
+        save_base_path,
+        step,
+        export_deploy: bool = True,
+        save_full_model_weights: bool | None = None,
+    ):
         is_gr00t_n1d7 = (
             SupportedModel(self.cfg.actor.model.model_type)
             == SupportedModel.GR00T_N1D7
         )
+        do_export_deploy = bool(is_gr00t_n1d7 and export_deploy)
         restore_weight_offload = bool(self.is_weight_offloaded)
-        if is_gr00t_n1d7 and restore_weight_offload:
+        if do_export_deploy and restore_weight_offload:
             self.load_param_and_grad(self.device)
         try:
-            super().save_checkpoint(save_base_path, step)
-            if is_gr00t_n1d7:
+            super().save_checkpoint(
+                save_base_path,
+                step,
+                save_full_model_weights=save_full_model_weights,
+            )
+            if do_export_deploy:
                 from pathlib import Path
 
                 base_path = Path(save_base_path)
@@ -256,7 +267,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 self._export_gr00t_deploy_checkpoint(deploy_dir)
         finally:
             if (
-                is_gr00t_n1d7
+                do_export_deploy
                 and restore_weight_offload
                 and not self.is_weight_offloaded
             ):
