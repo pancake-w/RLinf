@@ -366,16 +366,6 @@ class R2S2ROvenEnv(gym.Env):
         self.gpu_review_postprocess = bool(cfg.get("gpu_review_postprocess", False))
         self.batched_render = bool(cfg.get("batched_render", False))
         self.samples_per_pixel = int(cfg.get("samples_per_pixel", 16))
-        self.rt_use_denoiser = cfg.get("rt_use_denoiser")
-        if self.rt_use_denoiser is not None:
-            if not isinstance(self.rt_use_denoiser, bool):
-                raise ValueError(
-                    f"Expected boolean rt_use_denoiser or null, got {self.rt_use_denoiser!r}"
-                )
-            if self.headless_physics_only:
-                raise ValueError(
-                    "Expected rendered cameras for rt_use_denoiser, got headless_physics_only"
-                )
         self.task_prompt = str(cfg.get("task_prompt", DEFAULT_OVEN_PROMPT))
         self.video_cfg = cfg.get("video_cfg", {"save_video": False})
         self._is_start = True
@@ -508,9 +498,6 @@ class R2S2ROvenEnv(gym.Env):
                 num_envs=1,
                 samples_per_pixel=self.samples_per_pixel,
                 horizon_steps=self.max_episode_steps,
-                rt_use_denoiser=self.rt_use_denoiser,
-                # PPO reads its own EEF state and review cameras at chunk boundaries.
-                obs_mode="none",
             )
             if hasattr(env, "base"):
                 env.base.gpu_review_postprocess = self.gpu_review_postprocess
@@ -555,6 +542,12 @@ class R2S2ROvenEnv(gym.Env):
                     dup_sock.close()
             except Exception:
                 pass
+
+    def _clear_worker_pool(self) -> None:
+        self._worker_conns.clear()
+        self._worker_procs.clear()
+        self._worker_slices.clear()
+        self._worker_rgb = []
 
     def _force_kill_workers(
         self, *, close_conns: bool = True, grace_s: float = 2.0
@@ -604,10 +597,7 @@ class R2S2ROvenEnv(gym.Env):
                     conn.close()
                 except Exception:
                     pass
-            self._worker_conns.clear()
-            self._worker_procs.clear()
-            self._worker_slices.clear()
-            self._worker_rgb = []
+            self._clear_worker_pool()
         return survivors
 
     def _exchange_with_workers(
@@ -730,10 +720,7 @@ class R2S2ROvenEnv(gym.Env):
                     conn.close()
                 except Exception:
                     pass
-            self._worker_conns.clear()
-            self._worker_procs.clear()
-            self._worker_slices.clear()
-            self._worker_rgb = []
+            self._clear_worker_pool()
             raise TimeoutError(
                 timeout_info.get(
                     "msg",
@@ -1302,10 +1289,7 @@ class R2S2ROvenEnv(gym.Env):
                         proc.join(timeout=0.5)
                     except Exception:
                         pass
-                self._worker_conns.clear()
-                self._worker_procs.clear()
-                self._worker_slices.clear()
-                self._worker_rgb = []
+                self._clear_worker_pool()
             return
         for env_i in self.envs:
             try:

@@ -95,7 +95,6 @@ env:
   train:
     total_num_envs: 256
     samples_per_pixel: 4
-    rt_use_denoiser: null  # Preserve the calibrated renderer (OptiX).
     subproc_shared_rgb: True
     max_episode_steps: 1200
     max_steps_per_rollout_epoch: 288
@@ -136,11 +135,6 @@ actor:
   sft_loss_weight: 0.1
   sft_data_path: /mnt/public2/weibingwen/Documents/r2s2r/datasets/oven/20261129-1728-data-oven-oneshot32-0mm-cal-v5-r0-50/full-dataset
   sft_micro_batch_size: 2
-  # Zero matches the PPO budget. Smaller batches increase gradient variance.
-  sft_global_batch_size: 0
-  # Optional finite augmentation bank. Each pass holds one view per D0 window.
-  sft_vlm_feature_cache_dir: null
-  sft_vlm_cache_passes: 1
   profile_update: False
   sft_num_workers: 2
   sft_task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
@@ -179,11 +173,6 @@ actor:
       # tune_visual=false): snapshot raw backbone outputs during rollout and reuse across
       # recompute_logprobs + PPO epochs (trainable vlln/projector/DiT/value_head run fresh).
       cache_frozen_backbone_features: True
-      compile_dit_blocks: False
-      gpu_vision_preprocess: False
-      compile_vlm_rollout: False
-      compile_dit_rollout: False
-      compile_mode: reduce-overhead
       # Exact native Oven prompt+dual-camera sequence length (176 visual + 26 text = 202),
       # matching CT-20k SFT, Aux-SFT, and serve_groot.py deployment bit-for-bit (0.0 diff).
       # Avoids unmasked right-padding drift in vl_self_attention (pad=570 shifted actions by 16.7 mm)
@@ -204,7 +193,6 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "full_shard"
-    wrap_policy: null  # p6k can wrap Qwen3Backbone as one frozen unit.
     gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
     use_orig_params: True
