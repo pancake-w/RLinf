@@ -29,7 +29,6 @@ Implements docs/design/f4r-oven-baseline-reproduction-20261209.md §5 M3:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import multiprocessing as mp
 import multiprocessing.connection as mp_conn
@@ -40,6 +39,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -103,41 +103,56 @@ def _to_plain_cfg(cfg: Any) -> dict[str, Any]:
         return {k: cfg[k] for k in cfg.keys()}
 
 
-def _obs_to_np(obs: dict[str, Any], *, drop_blank_images: bool = False) -> dict[str, Any]:
+_RGB_KEYS = ("main_images", "wrist_images")
+_RGB_SHAPE = (480, 640, 3)
+
+
+def _rgb_slots(buffer: Any) -> np.ndarray:
+    """View anonymous shared storage as [current/final, camera, lane, H, W, C]."""
+    return np.frombuffer(buffer, dtype=np.uint8).reshape(2, 2, -1, *_RGB_SHAPE)
+
+
+def _obs_to_np(
+    obs: dict[str, Any],
+    *,
+    drop_blank_images: bool = False,
+    rgb_slot: np.ndarray | None = None,
+) -> dict[str, Any]:
     if drop_blank_images:
         return {
             "_blank": True,
             "states": obs["states"].numpy(),
             "task_descriptions": list(obs["task_descriptions"]),
         }
-    return {
-        "main_images": obs["main_images"].numpy(),
-        "wrist_images": obs["wrist_images"].numpy(),
+    out = {
         "states": obs["states"].numpy(),
         "task_descriptions": list(obs["task_descriptions"]),
     }
+    for i, key in enumerate(_RGB_KEYS):
+        frame = obs[key].numpy()
+        if rgb_slot is None:
+            out[key] = frame
+        else:
+            if frame.shape != rgb_slot[i].shape:
+                raise ValueError(
+                    f"Expected {key} shape {rgb_slot[i].shape}, got {frame.shape}"
+                )
+            np.copyto(rgb_slot[i], frame, casting="no")
+    return out
 
 
-def _obs_from_np(obs_np: dict[str, Any]) -> dict[str, Any]:
-    if obs_np.get("_blank", False):
-        states = torch.from_numpy(obs_np["states"])
-        n = int(states.shape[0])
-        blank = torch.zeros((n, 480, 640, 3), dtype=torch.uint8)
-        return {
-            "main_images": blank,
-            "wrist_images": blank.clone(),
-            "states": states,
-            "task_descriptions": list(obs_np["task_descriptions"]),
-        }
-    return {
-        "main_images": torch.from_numpy(obs_np["main_images"]),
-        "wrist_images": torch.from_numpy(obs_np["wrist_images"]),
-        "states": torch.from_numpy(obs_np["states"]),
-        "task_descriptions": list(obs_np["task_descriptions"]),
-    }
+def _attach_rgb(obs: dict[str, Any], info: dict[str, Any], buffer: Any) -> None:
+    # One in-flight command per worker. Only the parent concatenation may
+    # borrow these views, since the next command overwrites both slots.
+    slots = _rgb_slots(buffer)
+    obs.update(zip(_RGB_KEYS, slots[0]))
+    if "final_observation" in info:
+        info["final_observation"].update(zip(_RGB_KEYS, slots[1]))
 
 
-def _info_to_np(info: dict[str, Any]) -> dict[str, Any]:
+def _info_to_np(
+    info: dict[str, Any], *, final_rgb: np.ndarray | None = None
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "success": info["success"].numpy(),
         "episode": {k: v.numpy() for k, v in info["episode"].items()},
@@ -145,7 +160,9 @@ def _info_to_np(info: dict[str, Any]) -> dict[str, Any]:
     if "executed_mask" in info:
         out["executed_mask"] = info["executed_mask"].numpy()
     if "final_observation" in info:
-        out["final_observation"] = _obs_to_np(info["final_observation"], drop_blank_images=False)
+        out["final_observation"] = _obs_to_np(
+            info["final_observation"], rgb_slot=final_rgb
+        )
     if "final_info" in info:
         out["final_info"] = _info_to_np(info["final_info"])
     for flag in ("_final_observation", "_final_info", "_elapsed_steps"):
@@ -162,9 +179,13 @@ def _oven_subproc_worker(
     total_num_processes: int,
     record_metrics: bool,
     lane_idx_offset: int,
+    rgb_buffer: Any = None,
 ) -> None:
     env = None
     try:
+        current_rgb, final_rgb = (
+            _rgb_slots(rgb_buffer) if rgb_buffer is not None else (None, None)
+        )
         cfg_child = dict(cfg_dict)
         cfg_child["subproc_workers"] = 1
         env = R2S2ROvenEnv(
@@ -186,20 +207,28 @@ def _oven_subproc_worker(
                     (
                         "ok",
                         (
-                            _obs_to_np(obs),
+                            _obs_to_np(obs, rgb_slot=current_rgb),
                             _info_to_np(info),
                             env._lane_elapsed.numpy().copy(),
                         ),
                     )
                 )
-            elif cmd == "chunk_step":
-                actions_np = payload
-                obs_list, rew, terms, truncs, infos_list = env.chunk_step(actions_np)
+            elif cmd in ("chunk_step", "chunk_step_final"):
+                obs_list, rew, terms, truncs, infos_list = env.chunk_step(
+                    payload, final_only=cmd == "chunk_step_final"
+                )
                 compact_obs = [
-                    _obs_to_np(o, drop_blank_images=(not env.render_every_substep and idx < len(obs_list) - 1))
+                    _obs_to_np(
+                        o,
+                        drop_blank_images=not env.render_every_substep
+                        and idx < len(obs_list) - 1,
+                        rgb_slot=current_rgb if idx == len(obs_list) - 1 else None,
+                    )
                     for idx, o in enumerate(obs_list)
                 ]
-                compact_infos = [_info_to_np(inf) for inf in infos_list]
+                compact_infos = [
+                    _info_to_np(inf, final_rgb=final_rgb) for inf in infos_list
+                ]
                 stats = (
                     env.total_completed_episodes,
                     env.total_success_episodes,
@@ -224,7 +253,6 @@ def _oven_subproc_worker(
                 env.update_reset_state_ids()
                 conn.send(("ok", None))
             elif cmd == "close":
-                env.close()
                 conn.send(("ok", None))
                 break
             else:
@@ -247,31 +275,28 @@ def _oven_subproc_worker(
 
 
 def _concat_obs_np(obs_parts: list[dict[str, Any]]) -> dict[str, Any]:
-    if all(p.get("_blank", False) for p in obs_parts):
-        states = torch.from_numpy(np.concatenate([p["states"] for p in obs_parts], axis=0))
-        n = int(states.shape[0])
-        # Zero-allocation broadcast view for intermediate non-rendered substeps
-        # (never mutated in-place; obs_list[-1] always carries real rendered buffers).
-        blank = torch.zeros((1, 1, 1, 1), dtype=torch.uint8).expand(n, 480, 640, 3)
-        descs: list[str] = []
-        for p in obs_parts:
-            descs.extend(p["task_descriptions"])
-        return {
-            "main_images": blank,
-            "wrist_images": blank,
-            "states": states,
-            "task_descriptions": descs,
-        }
-    parts_full = [_obs_from_np(p) for p in obs_parts]
-    descs = []
-    for p in parts_full:
-        descs.extend(p["task_descriptions"])
-    return {
-        "main_images": torch.cat([p["main_images"] for p in parts_full], dim=0),
-        "wrist_images": torch.cat([p["wrist_images"] for p in parts_full], dim=0),
-        "states": torch.cat([p["states"] for p in parts_full], dim=0),
-        "task_descriptions": descs,
+    states = torch.from_numpy(np.concatenate([p["states"] for p in obs_parts]))
+    out = {
+        "states": states,
+        "task_descriptions": [d for p in obs_parts for d in p["task_descriptions"]],
     }
+    if all(p.get("_blank", False) for p in obs_parts):
+        blank = torch.zeros((1, 1, 1, 1), dtype=torch.uint8).expand(
+            len(states), *_RGB_SHAPE
+        )
+        out.update(main_images=blank, wrist_images=blank)
+    else:
+        # Always return private storage, including single-part and non-reset
+        # lanes reused by final_observation. Consumers may retain these tensors.
+        for key in _RGB_KEYS:
+            frames = [
+                np.broadcast_to(np.uint8(0), (len(p["states"]), *_RGB_SHAPE))
+                if p.get("_blank", False)
+                else p[key]
+                for p in obs_parts
+            ]
+            out[key] = torch.from_numpy(np.concatenate(frames))
+    return out
 
 
 def _concat_info_np(
@@ -341,6 +366,16 @@ class R2S2ROvenEnv(gym.Env):
         self.gpu_review_postprocess = bool(cfg.get("gpu_review_postprocess", False))
         self.batched_render = bool(cfg.get("batched_render", False))
         self.samples_per_pixel = int(cfg.get("samples_per_pixel", 16))
+        self.rt_use_denoiser = cfg.get("rt_use_denoiser")
+        if self.rt_use_denoiser is not None:
+            if not isinstance(self.rt_use_denoiser, bool):
+                raise ValueError(
+                    f"Expected boolean rt_use_denoiser or null, got {self.rt_use_denoiser!r}"
+                )
+            if self.headless_physics_only:
+                raise ValueError(
+                    "Expected rendered cameras for rt_use_denoiser, got headless_physics_only"
+                )
         self.task_prompt = str(cfg.get("task_prompt", DEFAULT_OVEN_PROMPT))
         self.video_cfg = cfg.get("video_cfg", {"save_video": False})
         self._is_start = True
@@ -358,6 +393,7 @@ class R2S2ROvenEnv(gym.Env):
         self._worker_procs: list[Any] = []
         self._worker_conns: list[Any] = []
         self._worker_slices: list[tuple[int, int]] = []
+        self._worker_rgb: list[Any] = []
         self.envs: list[Any] = []
         self.nominal_cams: list[dict[str, Any] | None] = []
         self.active_visual_augs: list[dict[str, Any]] = []
@@ -373,6 +409,14 @@ class R2S2ROvenEnv(gym.Env):
                     cnt = base_n + (1 if w_idx < rem else 0)
                     start = cursor
                     cursor += cnt
+                    # RawArray is backed by an unlinked mmap. No named segment
+                    # survives a crash, even if a worker exits without finally.
+                    rgb_buffer = None
+                    if cfg.get("subproc_shared_rgb", False):
+                        rgb_buffer = ctx.RawArray(
+                            "B", 4 * cnt * int(np.prod(_RGB_SHAPE))
+                        )
+                        self._worker_rgb.append(rgb_buffer)
                     parent_conn, child_conn = ctx.Pipe(duplex=True)
                     proc = ctx.Process(
                         target=_oven_subproc_worker,
@@ -384,6 +428,7 @@ class R2S2ROvenEnv(gym.Env):
                             int(total_num_processes),
                             bool(record_metrics),
                             int(self._lane_idx_offset + start),
+                            rgb_buffer,
                         ),
                         daemon=True,
                     )
@@ -408,6 +453,7 @@ class R2S2ROvenEnv(gym.Env):
             except BaseException:
                 if self._worker_conns or self._worker_procs:
                     self.close()
+                self._worker_rgb = []
                 raise
             return
 
@@ -462,10 +508,13 @@ class R2S2ROvenEnv(gym.Env):
                 num_envs=1,
                 samples_per_pixel=self.samples_per_pixel,
                 horizon_steps=self.max_episode_steps,
+                rt_use_denoiser=self.rt_use_denoiser,
+                # PPO reads its own EEF state and review cameras at chunk boundaries.
+                obs_mode="none",
             )
             if hasattr(env, "base"):
                 env.base.gpu_review_postprocess = self.gpu_review_postprocess
-            env.reset(seed=self.seed)
+            env.reset(seed=self.seed, discard_observation=True)
             return env
 
     @property
@@ -558,6 +607,7 @@ class R2S2ROvenEnv(gym.Env):
             self._worker_conns.clear()
             self._worker_procs.clear()
             self._worker_slices.clear()
+            self._worker_rgb = []
         return survivors
 
     def _exchange_with_workers(
@@ -657,6 +707,10 @@ class R2S2ROvenEnv(gym.Env):
                         break
                     w_idx = conn_to_idx[r_conn]
                     reply = r_conn.recv()
+                    if reply[0] == "err":
+                        raise RuntimeError(
+                            f"R2S2ROvenEnv worker {w_idx} failed during {op}:\n{reply[1]}"
+                        )
                     results[w_idx] = reply
                     remaining_conns.remove(r_conn)
                     with state_lock:
@@ -679,6 +733,7 @@ class R2S2ROvenEnv(gym.Env):
             self._worker_conns.clear()
             self._worker_procs.clear()
             self._worker_slices.clear()
+            self._worker_rgb = []
             raise TimeoutError(
                 timeout_info.get(
                     "msg",
@@ -687,6 +742,11 @@ class R2S2ROvenEnv(gym.Env):
             ) from None
 
         if caught_exc is not None:
+            survivors = self._force_kill_workers()
+            if survivors:
+                logger.error(
+                    f"SAPIEN_SUBPROC_SURVIVORS op={op} surviving_pids={survivors}"
+                )
             raise caught_exc
 
         assert all(item is not None for item in results)
@@ -734,13 +794,16 @@ class R2S2ROvenEnv(gym.Env):
             if explicit_seed is not None:
                 scene_seed = int(explicit_seed)
             sample, _, _ = sample_and_apply_valid_start(
-                env_i, slot, scene_seed, settle_ticks=4
+                env_i, slot, scene_seed, settle_ticks=4, discard_observation=True
             )
             self.active_visual_augs[lane_idx] = sample.visual_aug
             if self.nominal_cams[lane_idx] is not None:
                 apply_visual_camera_dr(env_i, self.nominal_cams[lane_idx], sample.visual_aug)
         else:
-            env_i.reset(seed=int(explicit_seed if explicit_seed is not None else draw_global))
+            env_i.reset(
+                seed=int(explicit_seed if explicit_seed is not None else draw_global),
+                discard_observation=True,
+            )
             self.active_visual_augs[lane_idx] = {"mode": "nominal"}
 
         self._lane_elapsed[lane_idx] = 0
@@ -777,14 +840,19 @@ class R2S2ROvenEnv(gym.Env):
             or len(lane_indices) <= 1
         ):
             return False
+        from r2s2r.twin.render.mesh import MeshRenderer
+
         for lane_i in lane_indices:
             env_i = self.envs[lane_i]
             if (
-                getattr(env_i, "renderer", None) is not None
+                not isinstance(env_i.renderer, MeshRenderer)
                 or not getattr(env_i, "render_enabled", False)
-                or getattr(getattr(env_i, "workcell", None), "appearance", None) != "mesh"
+                or getattr(getattr(env_i, "workcell", None), "appearance", None)
+                != "mesh"
                 or not hasattr(getattr(env_i, "base", None), "capture_review_cameras")
-                or not hasattr(getattr(env_i, "base", None), "readback_review_cameras_gpu")
+                or not hasattr(
+                    getattr(env_i, "base", None), "readback_review_cameras_gpu"
+                )
             ):
                 return False
         return True
@@ -814,24 +882,28 @@ class R2S2ROvenEnv(gym.Env):
             for lane_i in lane_indices
         ]
 
-        # Phase 3: read back compact uint8 images, map logical camera keys, and apply
-        # strictly lane-local photometric DR (apply_photometric_dr slices raw[0]).
+        # One host synchronization for the compact uint8 batch. Preserve each
+        # lane's camera mapping and photometric parameters after readback.
+        views = []
+        for lane_i, frames in zip(lane_indices, gpu_frames_per_lane):
+            cameras = self.envs[lane_i].workcell.observation.cameras
+            views.append((frames[cameras["image"]], frames[cameras["wrist_image"]]))
+        if all(torch.is_tensor(frame) for pair in views for frame in pair):
+            packed = (
+                torch.stack([frame for pair in views for frame in pair]).cpu().numpy()
+            )
+            views = list(zip(packed[::2], packed[1::2]))
         results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         apply_photo = None
-        for lane_i, raw_frames in zip(lane_indices, gpu_frames_per_lane):
+        for lane_i, (third_view, wrist_view) in zip(lane_indices, views):
             env_i = self.envs[lane_i]
-            host_frames = {
-                name: (val.detach().cpu().numpy() if torch.is_tensor(val) else val)
-                for name, val in raw_frames.items()
-            }
-            imgs = {
-                key: host_frames[name]
-                for key, name in env_i.workcell.observation.cameras.items()
-            }
+            imgs = {"image": third_view, "wrist_image": wrist_view}
             aug = self.active_visual_augs[lane_i]
             if aug.get("mode", "nominal") != "nominal":
                 if apply_photo is None:
-                    from r2s2r.learn.f4r.failure_dr import apply_photometric_dr as apply_photo
+                    from r2s2r.learn.f4r.failure_dr import (
+                        apply_photometric_dr as apply_photo,
+                    )
 
                 imgs = apply_photo(imgs, aug)
             third = _to_hwc_u8(imgs["image"])
@@ -920,6 +992,8 @@ class R2S2ROvenEnv(gym.Env):
                         f"R2S2ROvenEnv subproc worker {w_idx} error in reset:\n{payload}"
                     )
                 o_np, i_np, el_np = payload
+                if self._worker_rgb:
+                    _attach_rgb(o_np, i_np, self._worker_rgb[w_idx])
                 obs_parts.append(o_np)
                 info_parts.append(i_np)
                 elapsed_parts.append(el_np)
@@ -968,9 +1042,12 @@ class R2S2ROvenEnv(gym.Env):
         self.total_physics_steps += 1
 
         # Strictly Table I stable terminal success (NEVER latched M5!).
-        door_rad = float(env_i.base.oven.get_qpos()[0, 0].cpu().item())
-        task_ok = bool(np.asarray(env_i.base.task_success(), dtype=bool).reshape(-1)[0])
-        stable_success = (res.reason[0] == "success") and task_ok and (door_rad < 0.10)
+        # StepResult.success is the instantaneous task predicate at this pose.
+        stable_success = (
+            res.reason[0] == "success"
+            and bool(res.success[0])
+            and float(env_i.base.oven.get_qpos()[0, 0].item()) < 0.10
+        )
         # Absorbing failures (e.g. object_off_table) and the finite-horizon 1,200-tick
         # deadline are terminal task failures (return 0.0, NO value bootstrap). Live
         # episodes split at the 288-tick rollout collection boundary remain dones=False
@@ -985,8 +1062,17 @@ class R2S2ROvenEnv(gym.Env):
         self._lane_returns[lane_idx] += reward
         return reward, terminated, truncated, stable_success
 
-    def chunk_step(self, chunk_actions: Union[torch.Tensor, np.ndarray]):
-        """Execute a [num_envs, K, 7] physical_v2 action chunk with post-terminal masking."""
+    def chunk_step(
+        self,
+        chunk_actions: Union[torch.Tensor, np.ndarray],
+        *,
+        final_only: bool = False,
+    ):
+        """Execute [num_envs, K, 7] actions and mask all post-terminal slots.
+
+        With final_only, emit just the last observation and info. Rewards,
+        termination and execution masks always cover all K ticks.
+        """
         if isinstance(chunk_actions, torch.Tensor):
             actions_np = chunk_actions.detach().cpu().float().numpy()
         else:
@@ -996,8 +1082,9 @@ class R2S2ROvenEnv(gym.Env):
                 f"Expected chunk_actions shape [{self._num_envs}, K, 7], got {actions_np.shape}"
             )
         if self._worker_conns:
+            command = "chunk_step_final" if final_only else "chunk_step"
             cmds = [
-                ("chunk_step", np.ascontiguousarray(actions_np[start:end]))
+                (command, np.ascontiguousarray(actions_np[start:end]))
                 for start, end in self._worker_slices
             ]
             replies = self._exchange_with_workers(
@@ -1009,9 +1096,11 @@ class R2S2ROvenEnv(gym.Env):
                     raise RuntimeError(
                         f"R2S2ROvenEnv subproc worker {w_idx} error in chunk_step:\n{payload}"
                     )
+                if self._worker_rgb:
+                    _attach_rgb(payload[0][-1], payload[4][-1], self._worker_rgb[w_idx])
                 w_results.append(payload)
 
-            chunk_size = int(actions_np.shape[1])
+            chunk_size = len(w_results[0][0])
             obs_list = [
                 _concat_obs_np([res[0][k] for res in w_results])
                 for k in range(chunk_size)
@@ -1063,8 +1152,12 @@ class R2S2ROvenEnv(gym.Env):
                     lane_done[i] = True
 
             is_last_substep = k == (chunk_size - 1)
+            if final_only and not is_last_substep and not self.render_every_substep:
+                continue
             need_render = self.render_every_substep or is_last_substep
             obs_k = self._pack_obs(render_images=need_render)
+            if final_only and not is_last_substep:
+                continue
             info_k = {
                 "success": self._lane_success_once.clone(),
                 "episode": {
@@ -1094,10 +1187,7 @@ class R2S2ROvenEnv(gym.Env):
         infos_list[-1]["episode"]["cross_boundary_success"] = self._lane_cross_boundary_success.clone()
 
         if bool(past_dones.any().item()) and self.auto_reset:
-            final_obs = {
-                k: (v.clone() if isinstance(v, torch.Tensor) else list(v))
-                for k, v in obs_list[-1].items()
-            }
+            final_obs = obs_list[-1]
             final_info = {
                 "success": self._lane_success_once.clone(),
                 "executed_mask": executed_mask.clone(),
@@ -1215,6 +1305,7 @@ class R2S2ROvenEnv(gym.Env):
                 self._worker_conns.clear()
                 self._worker_procs.clear()
                 self._worker_slices.clear()
+                self._worker_rgb = []
             return
         for env_i in self.envs:
             try:

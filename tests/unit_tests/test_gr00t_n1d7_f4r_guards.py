@@ -386,6 +386,110 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             runner = EmbodiedRunner(cfg=cfg, actor=actor, rollout=rollout, env=env)
         return runner, env, actor, exp_name
 
+    def test_sft_feature_bank_k_pass_mixed_replay_and_integrity(self):
+        from torch.utils.data import default_collate
+
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
+            _FeatureBank,
+            _FeatureCollator,
+            _FeatureDataset,
+            _FeatureSampler,
+        )
+
+        class AugmentedWindows:
+            def __init__(self):
+                self.calls = []
+
+            def __len__(self):
+                return 3
+
+            def __getitem__(self, idx):
+                self.calls.append(idx)
+                value = idx + torch.rand(1)
+                return {
+                    "state": value,
+                    "action": value + 2,
+                    "action_mask": torch.ones_like(value),
+                    "embodiment_id": 7,
+                    "pixel_values": value,
+                    "attention_mask": torch.ones(202, dtype=torch.long),
+                }
+
+        class FrozenVLM:
+            compute_dtype = torch.bfloat16
+
+            def __init__(self):
+                self.calls = []
+
+            def prepare_input(self, data):
+                return data, None
+
+            def backbone(self, inputs):
+                pixels = inputs["pixel_values"]
+                self.calls.append(len(pixels))
+                return {
+                    "backbone_features": pixels[:, None].expand(-1, 202, 2048),
+                    "backbone_attention_mask": inputs["attention_mask"].bool(),
+                    "image_mask": inputs["attention_mask"].bool(),
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            manifest = {"passes": 2, "prompt": "oven"}
+            bank = _FeatureBank.open(directory, manifest)
+            ds = _FeatureDataset(AugmentedWindows(), bank, passes=2)
+            sampler = _FeatureSampler(ds, num_replicas=1, rank=0)
+            collate = _FeatureCollator(
+                bank, lambda rows: {"inputs": default_collate(rows)}
+            )
+            vlm = FrozenVLM()
+
+            def run(slots):
+                data = collate([ds[i] for i in slots])
+                batch = data["inputs"]
+                features = data["vlm_cache"].resolve(vlm, batch)
+                torch.testing.assert_close(
+                    features["backbone_features"][:, 0],
+                    batch["state"].bfloat16().expand(-1, 2048),
+                    rtol=0,
+                    atol=0,
+                )
+                self.assertTrue(torch.equal(batch["action"], batch["state"] + 2))
+                return batch["state"], features["backbone_features"]
+
+            before = torch.get_rng_state()
+            first_state, first = run([0, 2])
+            self.assertTrue(torch.equal(before, torch.get_rng_state()))
+            state, mixed = run([2, 1, 0])
+            self.assertTrue(torch.equal(first_state, state[[2, 0]]))
+            self.assertTrue(torch.equal(first, mixed[[2, 0]]))
+            sampler.set_epoch(1)
+            self.assertEqual(sorted(sampler), [3, 4, 5])
+            second_state, _ = run(sorted(sampler))
+            self.assertFalse(torch.equal(first_state, second_state[[0, 2]]))
+            sampler.set_epoch(2)
+            self.assertEqual(sorted(sampler), [0, 1, 2])
+            replay_state, replay = run(sorted(sampler))
+            self.assertTrue(torch.equal(state, replay_state.flip(0)))
+            self.assertTrue(torch.equal(mixed, replay.flip(0)))
+            self.assertEqual(vlm.calls, [2, 1, 3])
+            self.assertEqual(len(ds.dataset.calls), 6)
+            collate.state_dropout_prob = 1.0
+            dropped = collate([ds[0]])["inputs"]["state"]
+            self.assertEqual(dropped.count_nonzero().item(), 0)
+            self.assertTrue(torch.equal(ds[0][1]["state"], first_state[0]))
+            collate.state_dropout_prob = 0.0
+            with self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
+                _FeatureBank.open(directory, {**manifest, "prompt": "changed"})
+            row = directory / "0.safetensors"
+            row.unlink()
+            rebuilt, _ = run([0])
+            self.assertTrue(torch.equal(rebuilt, first_state[:1]))
+            payload = row.read_bytes()
+            row.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+            with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
+                ds[0]
+
     def test_restart_at_step50_blocks_until_valid_approval(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -1658,6 +1762,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
 
     def test_real_dcp_save_load_roundtrip_restores_model_adamw_and_scheduler(self):
         from torch.distributed.checkpoint.state_dict import StateDictOptions
+
         from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
         from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
 
@@ -1825,7 +1930,9 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
 
     def test_first_epoch_logprob_verification_matches_recompute_and_fails_before_step(self):
         from contextlib import nullcontext
+
         from omegaconf import OmegaConf
+
         from rlinf.workers.actor.embodied_fsdp_actor_worker import (
             EmbodiedFSDPActor,
         )
@@ -2463,6 +2570,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         import pyarrow as pa
         import pyarrow.parquet as pq
         from gr00t.data.embodiment_tags import EmbodimentTag
+
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
             LeRobotGr00tAuxSftDataset,
             build_gr00t_sft_raw_frame_cache,
@@ -2564,6 +2672,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
 
     def test_compact_blank_intermediate_obs_zero_allocation(self):
         import numpy as np
+
         from rlinf.envs.sim.maniskill.r2s2r_oven_env import _concat_obs_np
 
         parts = [
@@ -2578,6 +2687,214 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         self.assertEqual(int(out["main_images"].sum().item()), 0)
         self.assertEqual(tuple(out["states"].shape), (8, 7))
 
+    def test_oven_prompt_cache_keeps_hf_pixels_and_invalidates_text_and_grid(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import (
+            Qwen2TokenizerFast,
+            Qwen2VLImageProcessorFast,
+            Qwen3VLProcessor,
+            Qwen3VLVideoProcessor,
+        )
+
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.gr00t_action_model import (
+            _OvenPromptCache,
+        )
+
+        tokenizer = Qwen2TokenizerFast(
+            tokenizer_object=Tokenizer(
+                WordLevel({"<unk>": 0, "oven": 1, "door": 2}, unk_token="<unk>")
+            ),
+            additional_special_tokens=["<|image_pad|>", "<|video_pad|>"],
+        )
+        processor = Qwen3VLProcessor(
+            image_processor=Qwen2VLImageProcessorFast(patch_size=16),
+            tokenizer=tokenizer,
+            video_processor=Qwen3VLVideoProcessor(),
+        )
+        cached = _OvenPromptCache(processor)
+        for height, word in [
+            (256, "oven"),
+            (256, "oven"),
+            (288, "oven"),
+            (288, "door"),
+        ]:
+            images = torch.randint(256, (4, 3, height, 352), dtype=torch.uint8)
+            args = {
+                "text": [word + "<|image_pad|><|image_pad|>"] * 2,
+                "images": list(images),
+                "return_tensors": "pt",
+                "padding": True,
+            }
+            expected = processor(**args)
+            actual = cached(**args)
+            self.assertEqual(expected.keys(), actual.keys())
+            for field in expected:
+                self.assertTrue(torch.equal(actual[field], expected[field]), field)
+
+    def test_oven_feature_replay_and_terminal_values(self):
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7 import gr00t_action_model as gam
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
+            _FeatureBatch,
+        )
+
+        class TinyBackbone(torch.nn.Module):
+            calls = 0
+
+            def prepare_input(self, inputs):
+                return {"pixel_values": inputs["pixel_values"]}
+
+            def forward(self, inputs):
+                self.calls += 1
+                features = inputs["pixel_values"]
+                return gam.BatchFeature(
+                    data={
+                        "backbone_features": features,
+                        "backbone_attention_mask": torch.ones(
+                            features.shape[:2], dtype=torch.bool
+                        ),
+                        "image_mask": (torch.arange(202) < 176).expand(
+                            features.shape[:2]
+                        ),
+                    }
+                )
+
+        config = gam.Gr00tN1d7Config(
+            max_state_dim=7,
+            max_action_dim=7,
+            action_horizon=16,
+            max_num_embodiments=1,
+            hidden_size=16,
+            input_embedding_dim=16,
+            backbone_embedding_dim=16,
+            diffusion_model_cfg={
+                "num_layers": 2,
+                "num_attention_heads": 2,
+                "attention_head_dim": 8,
+                "output_dim": 16,
+                "dropout": 0.0,
+                "final_dropout": False,
+                "interleave_self_attention": True,
+            },
+        )
+        policy = gam.GR00T_N1_7_ForRLActionPrediction
+        model = policy.__new__(policy)
+        torch.nn.Module.__init__(model)
+        model.config = config
+        model.action_head = gam.FlowMatchingActionHeadForRLActionPrediction(
+            config,
+            {
+                "add_value_head": True,
+                "stochastic_denoise_step": "last",
+                "cache_frozen_backbone_features": True,
+                "rollout_micro_batch_size": 2,
+            },
+            16,
+        )
+        model.backbone = TinyBackbone()
+        model.verify_and_latch_backbone_freeze_status()
+        model.obs_converter_type = "r2s2r_oven"
+        model.compute_dtype = torch.float32
+        model.padding_value = 202
+        model.valid_action_dim = model.action_dim = 7
+        model.output_action_chunks = 16
+        model.embodiment_tag = "libero_sim"
+        model.obs_convert_fn = lambda obs: {
+            "state": obs["states"].numpy(),
+            "image": obs["image"],
+        }
+        model.action_convert_fn = lambda action, chunk_size: action
+        model._modality_transform = SimpleNamespace(
+            process_observation=lambda obs, tag: {
+                "state": torch.from_numpy(obs["state"]),
+                "pixel_values": torch.from_numpy(obs["image"]),
+                "embodiment_id": torch.zeros(len(obs["state"]), dtype=torch.long),
+            },
+            decode_action=lambda action, **kwargs: action,
+        )
+        model.train(False)
+        obs = {"states": torch.randn(4, 1, 7), "image": torch.randn(4, 202, 16).numpy()}
+        before = torch.get_rng_state()
+        _, rollout = model.predict_action_batch(obs)
+        after = torch.get_rng_state()
+        inputs = rollout["forward_inputs"]
+        self.assertNotIn("pixel_values", inputs)
+        self.assertTrue(
+            torch.equal(
+                inputs["_cached_backbone_backbone_features"],
+                torch.from_numpy(obs["image"]),
+            )
+        )
+        # Match rollout and actor microbatch sizes for identical GEMM kernels.
+        for start in (0, 2, 0, 2):
+            rows = slice(start, start + 2)
+            replay = model.default_forward({k: v[rows] for k, v in inputs.items()})
+            torch.testing.assert_close(
+                replay["logprobs"], rollout["prev_logprobs"][rows], atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                replay["values"], rollout["prev_values"][rows, 0], atol=0, rtol=0
+            )
+            replay["logprobs"].sum().backward()
+            self.assertIsNotNone(model.action_head.vlln.weight.grad)
+        with self.assertRaisesRegex(ValueError, "missing.*backbone_features"):
+            model.default_forward(
+                {k: v for k, v in inputs.items() if not k.startswith("_cached_")}
+            )
+        self.assertEqual(model.backbone.calls, 2)
+
+        torch.set_rng_state(before)
+        values = model.predict_value_batch(obs)
+        self.assertTrue(torch.equal(values, rollout["prev_values"]))
+        self.assertTrue(torch.equal(torch.get_rng_state(), after))
+
+        batch = {
+            "state": inputs["state"],
+            "action": torch.randn(4, 16, 7),
+            "action_mask": torch.ones(4, 16, 7),
+            "embodiment_id": inputs["embodiment_id"],
+        }
+        cache = _FeatureBatch(
+            bank=None,
+            slots=list(range(4)),
+            missing=[],
+            live={},
+            hits={
+                k.removeprefix("_cached_backbone_"): v
+                for k, v in inputs.items()
+                if k.startswith("_cached_backbone_")
+            },
+        )
+        before = torch.get_rng_state()
+        live = model.sft_forward(
+            {**batch, "pixel_values": torch.from_numpy(obs["image"])}
+        )
+        torch.set_rng_state(before)
+        cached = model.sft_forward({"inputs": batch, "vlm_cache": cache})
+        self.assertTrue(torch.equal(live, cached))
+        self.assertEqual(model.backbone.calls, 5)
+
+        # A frozen child FSDP unit still exposes FP32 outside its forward.
+        model.register_parameter(
+            "master", torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+        )
+        model.action_head.bfloat16()
+        model.compute_dtype = torch.bfloat16
+        self.assertEqual(model.dtype, torch.float32)
+        live_inputs, action_inputs = model.prepare_input(
+            {**batch, "pixel_values": torch.from_numpy(obs["image"])}
+        )
+        self.assertEqual(live_inputs["pixel_values"].dtype, torch.bfloat16)
+        self.assertEqual(action_inputs.state.dtype, torch.bfloat16)
+        self.assertEqual(action_inputs.embodiment_id.dtype, torch.long)
+        self.assertEqual(
+            model._prepare_action_inputs_only(batch).state.dtype, torch.bfloat16
+        )
+
+        model.config.tune_visual = True
+        with self.assertRaisesRegex(ValueError, "strictly frozen"):
+            model.sft_forward({"inputs": batch, "vlm_cache": cache})
+
     def test_abort_during_recovery_save_ancestor_tracking_and_ordinary_scope(self):
         """Regression tests for Astra Round-2 Findings 1 & 2 and ordinary-run scope isolation."""
         import json
@@ -2585,8 +2902,10 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
+
         import torch.distributed.checkpoint as dcp
         from omegaconf import OmegaConf
+
         from rlinf.runners.embodied_runner import EmbodiedRunner
         from rlinf.utils.checkpoint import (
             find_matching_abort_marker,
@@ -2791,6 +3110,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
                 ).valid
             )
             # Empty weight_map MUST fail closed in _compute_deploy_artifact_digests!
+
             def _stub_empty_wm_save(actor_dir_str, step_num, publish_export_sentinel=True, **_kw):
                 ad = Path(actor_dir_str)
                 dep = ad / "deploy_gr00t"
@@ -2809,6 +3129,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
                 (ckpts1d / "global_step_150" / "actor" / "deploy_gr00t" / ".export_complete").exists()
             )
             # Metadata-only non-.safetensors shard ref ({"w": "config.json"}) MUST fail closed!
+
             def _stub_cfg_shard_save(actor_dir_str, step_num, publish_export_sentinel=True, **_kw):
                 ad = Path(actor_dir_str)
                 dep = ad / "deploy_gr00t"
@@ -3073,6 +3394,477 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             r2d._resumed_from_dir = str(rec60)
             r2d.logger = logging.getLogger("test_r2_f2d")
             self.assertTrue(r2d._reconcile_resume_hold_and_pause())
+
+
+def _oven_rgb_peer(conn, cfg, count, seed, total, record, offset, buffer):
+    """Exercise the oven pipe protocol without SAPIEN or a GPU."""
+    import numpy as np
+
+    from rlinf.envs.sim.maniskill.r2s2r_oven_env import (
+        _info_to_np,
+        _obs_to_np,
+        _rgb_slots,
+    )
+
+    def frame(value):
+        return {
+            "main_images": torch.full((count, 480, 640, 3), value, dtype=torch.uint8),
+            "wrist_images": torch.full(
+                (count, 480, 640, 3), value + 1, dtype=torch.uint8
+            ),
+            "states": torch.full((count, 7), float(value)),
+            "task_descriptions": ["oven"] * count,
+        }
+
+    current, final = _rgb_slots(buffer)
+    elapsed = np.zeros(count, dtype=np.int64)
+    conn.send(("ready", None))
+    while True:
+        cmd, payload = conn.recv()
+        info = {"success": torch.zeros(count, dtype=torch.bool), "episode": {}}
+        if cmd == "close":
+            break
+        if cmd == "reset":
+            obs = _obs_to_np(frame(payload[0]), rgb_slot=current)
+            conn.send(("ok", (obs, _info_to_np(info), elapsed)))
+        elif cmd == "chunk_step_final":
+            obs = _obs_to_np(frame(offset + 10), rgb_slot=current)
+            if offset == 0:
+                info.update(
+                    final_observation=frame(30),
+                    final_info=info.copy(),
+                    _final_observation=torch.ones(count, dtype=torch.bool),
+                )
+            compact = _info_to_np(info, final_rgb=final)
+            assert "main_images" not in obs and "wrist_images" not in obs
+            assert "main_images" not in compact.get("final_observation", {})
+            done = np.full((count, 1), offset == 0)
+            stats = (0, 0, 0, count, elapsed)
+            result = ([obs], done.astype(np.float32), done, ~done, [compact], stats)
+            conn.send(("ok", result))
+        elif cmd == "crash":
+            if offset == 0:
+                os._exit(7)
+            time.sleep(60)
+    conn.close()
+
+
+class TestOvenSharedRGB(unittest.TestCase):
+    def test_shared_rgb_reset_partial_terminal_reuse_and_crash(self):
+        from rlinf.envs.sim.maniskill import r2s2r_oven_env as oven
+
+        cfg = {"subproc_workers": 2, "subproc_shared_rgb": True}
+        with patch.object(oven, "_oven_subproc_worker", _oven_rgb_peer):
+            env = oven.R2S2ROvenEnv(cfg, 3, 0, 1, None)
+        workers = list(env._worker_procs)
+        try:
+            initial, _ = env.reset(seed=2)
+            observations, _, _, _, infos = env.chunk_step(
+                torch.zeros(3, 1, 7), final_only=True
+            )
+            env.reset(seed=80)
+            with self.assertRaises((EOFError, ConnectionResetError)):
+                env._exchange_with_workers("crash", [("crash", None)] * 2, timeout_s=5)
+            self.assertFalse(env._worker_rgb)
+            self.assertFalse(any(worker.is_alive() for worker in workers))
+            self.assertEqual(initial["main_images"][:, 0, 0, 0].tolist(), [2, 2, 4])
+            self.assertEqual(
+                observations[-1]["main_images"][:, 0, 0, 0].tolist(), [10, 10, 12]
+            )
+            terminal = infos[-1]["final_observation"]
+            self.assertEqual(
+                terminal["wrist_images"][:, 0, 0, 0].tolist(), [31, 31, 13]
+            )
+            self.assertEqual(
+                infos[-1]["_final_observation"].tolist(), [True, True, False]
+            )
+        finally:
+            env.close()
+
+
+class TestOvenCapture(unittest.TestCase):
+    def test_final_only_preserves_terminal_tick_and_skips_intermediate_observations(
+        self,
+    ):
+        from rlinf.envs.sim.maniskill.r2s2r_oven_env import R2S2ROvenEnv
+
+        class Lane(R2S2ROvenEnv):
+            def _create_single_env(self):
+                return SimpleNamespace(close=lambda: None)
+
+            def _step_lane_once(self, lane_idx, action7):
+                self._lane_elapsed[lane_idx] += 1
+                done = bool(self._lane_elapsed[lane_idx] == 5)
+                return float(done), done, False, done
+
+            def _pack_obs(self, *, render_images=True):
+                self.renders.append(render_images)
+                return {"states": self._lane_elapsed.clone()}
+
+        def step(final_only):
+            with tempfile.TemporaryDirectory() as root:
+                (Path(root) / "recipe.json").write_text("{}")
+                env = Lane(
+                    {
+                        "headless_physics_only": True,
+                        "auto_reset": False,
+                        "r2s2r_root": root,
+                        "recipe_path": "recipe.json",
+                    },
+                    1,
+                    0,
+                    1,
+                    None,
+                )
+            env.renders = []
+            try:
+                result = env.chunk_step(torch.zeros(1, 16, 7), final_only=final_only)
+                return result, env.renders
+            finally:
+                env.close()
+
+        full, renders = step(False)
+        last, compact = step(True)
+        self.assertEqual(renders, [False] * 15 + [True])
+        self.assertEqual(compact, [True])
+        self.assertEqual(len(last[0]), 1)
+        torch.testing.assert_close(last[0], full[0][-1:])
+        torch.testing.assert_close(last[1:4], full[1:4])
+        torch.testing.assert_close(last[4], full[4][-1:])
+        self.assertEqual(last[4][0]["executed_mask"].sum().item(), 5)
+
+    def test_mesh_capture_order_and_lane_local_augmentation(self):
+        try:
+            from r2s2r.twin.render.mesh import MeshRenderer
+        except ImportError as exc:
+            self.skipTest(f"Requires r2s2r mesh renderer: {exc}")
+
+        import numpy as np
+
+        from rlinf.envs.sim.maniskill.r2s2r_oven_env import R2S2ROvenEnv
+
+        events = []
+
+        class Cameras:
+            num_envs = 1
+
+            def __init__(self, value):
+                self.value = value
+
+            def capture_review_cameras(self):
+                events.append(("capture", self.value))
+
+            def readback_review_cameras_gpu(self):
+                events.append(("read", self.value))
+                return {
+                    name: torch.full((1, 3, 4, 3), self.value + i, dtype=torch.uint8)
+                    for i, name in enumerate(("third", "wrist"))
+                }
+
+            def render_review_cameras(self):
+                self.capture_review_cameras()
+                return {
+                    k: v.numpy() for k, v in self.readback_review_cameras_gpu().items()
+                }
+
+        def lane(value):
+            base = Cameras(value)
+            renderer = MeshRenderer()
+            renderer.bind(SimpleNamespace(unwrapped=base))
+            cameras = {"image": "third", "wrist_image": "wrist"}
+            pose = SimpleNamespace(p=torch.zeros(1, 3), q=torch.tensor([[1, 0, 0, 0]]))
+            return SimpleNamespace(
+                base=base,
+                renderer=renderer,
+                render_enabled=True,
+                render_images=lambda: renderer.render(cameras, [0]),
+                workcell=SimpleNamespace(
+                    appearance="mesh", observation=SimpleNamespace(cameras=cameras)
+                ),
+                agent=SimpleNamespace(
+                    tcp=SimpleNamespace(pose=pose),
+                    robot=SimpleNamespace(
+                        pose=pose, get_qpos=lambda: torch.zeros(1, 9)
+                    ),
+                ),
+            )
+
+        env = R2S2ROvenEnv.__new__(R2S2ROvenEnv)
+        env.headless_physics_only = False
+        env.envs = [lane(32), lane(48)]
+        env.active_visual_augs = [
+            {"mode": "nominal"},
+            {
+                "mode": "jitter",
+                "wrist_gamma": 1.0,
+                "third_gamma": 1.0,
+                "wrist_gain": 2,
+                "third_gain": 0.5,
+            },
+        ]
+        env.batched_render = False
+        serial = env._observe_lanes([1, 0])
+        events.clear()
+        env.batched_render = True
+        batched = env._observe_lanes([1, 0])
+        self.assertEqual(
+            events, [("capture", 48), ("capture", 32), ("read", 48), ("read", 32)]
+        )
+        for expected, actual in zip(serial, batched):
+            for left, right in zip(expected, actual):
+                np.testing.assert_array_equal(left, right)
+
+
+class TestOvenTraining(unittest.TestCase):
+    def test_auxiliary_gradients_and_window_budget(self):
+        from contextlib import nullcontext
+
+        from rlinf.utils.utils import masked_mean
+        from rlinf.workers.actor.embodied_fsdp_actor_worker import (
+            EmbodiedFSDPActor,
+            _materialize_metrics,
+            _sft_steps_per_optimizer_step,
+        )
+
+        class Policy(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.tensor(0.0))
+
+            def forward(self, data=None, forward_inputs=None, prev_logprobs=None, **kw):
+                if data is not None:
+                    return (self.weight - data["action"]).square().mean()
+                return {
+                    "logprobs": self.weight * forward_inputs["x"],
+                    "prev_logprobs": prev_logprobs,
+                    "values": torch.zeros_like(prev_logprobs),
+                }
+
+        for sft_total, micro in [(0, 2), (0, 4), (4, 2), (2, 2), (8, 1)]:
+            actor = object.__new__(EmbodiedFSDPActor)
+            actor.cfg = OmegaConf.create(
+                {
+                    "actor": {
+                        "global_batch_size": 8,
+                        "micro_batch_size": 2,
+                        "sft_micro_batch_size": micro,
+                        "sft_global_batch_size": sft_total,
+                        "model": {"model_type": "gr00t_n1d7", "action_dim": 1},
+                    },
+                    "runner": {"task_type": "embodied"},
+                    "env": {"train": {"max_episode_steps": 1200}},
+                    "algorithm": {
+                        "loss_type": "actor_critic",
+                        "adv_type": "gae",
+                        "logprob_type": "chunk_level",
+                        "reward_type": "chunk_level",
+                        "clip_ratio_low": 0.1,
+                        "clip_ratio_high": 0.2,
+                        "huber_delta": 10.0,
+                        "value_clip": 0.2,
+                        "entropy_bonus": 0.0,
+                    },
+                }
+            )
+            actor.model = Policy()
+            actor.device = torch.device("cpu")
+            actor.amp_context = nullcontext()
+            actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+            actor.before_micro_batch = lambda *args, **kwargs: nullcontext()
+            actor.gradient_accumulation = 4
+            actor.optimizer_steps = actor.critic_warmup_steps = 0
+            actor.loss_agg_func = masked_mean
+            actor.enable_sft_co_train = True
+            actor.sft_loss_weight = 0.1
+            actor._sft_wait = 0.0
+            actor._sft_steps = _sft_steps_per_optimizer_step(actor.cfg.actor, 1)
+            windows = torch.arange(1, (sft_total or 8) + 1, dtype=torch.float)
+            actor.data_loader = torch.utils.data.DataLoader(
+                [{"action": x} for x in windows], batch_size=micro
+            )
+            actor.sft_iterator = iter(actor.data_loader)
+            x = torch.arange(1, 9, dtype=torch.float).reshape(8, 1, 1)
+            metrics = {}
+            for idx, rows in enumerate(x.chunk(4)):
+                actor.train_micro_batch(
+                    {
+                        "forward_inputs": {"x": rows},
+                        "prev_logprobs": torch.zeros_like(rows),
+                        "returns": torch.zeros(2),
+                        "advantages": torch.ones(2),
+                        "prev_values": torch.zeros(2),
+                    },
+                    metrics,
+                    is_last=idx == 3,
+                )
+            _materialize_metrics(metrics)
+            self.assertEqual(actor._update_sft_consumed_windows, len(windows))
+            self.assertAlmostEqual(
+                sum(metrics["sft_loss"]) / len(metrics["sft_loss"]),
+                windows.square().mean().item(),
+                places=5,
+            )
+            # At ratio 1 with unit advantage the PPO derivative is -mean(x).
+            expected = -x.mean() - 0.2 * windows.mean()
+            torch.testing.assert_close(
+                actor.model.weight.grad, expected, rtol=0, atol=1e-6
+            )
+        actor.cfg.actor.sft_global_batch_size = 7
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            _sft_steps_per_optimizer_step(actor.cfg.actor, 2)
+
+    def test_selective_sync_matches_full_bf16_load(self):
+        import asyncio
+        import copy
+
+        from rlinf.hybrid_engines.weight_syncer.bucket_syncer import BucketWeightSyncer
+        from rlinf.utils.utils import collect_param_names_need_sync
+        from rlinf.workers.actor.embodied_fsdp_actor_worker import (
+            _backbone_digest,
+            _rollout_tensors,
+        )
+
+        actor = torch.nn.Module()
+        actor.backbone = torch.nn.Linear(3, 4).requires_grad_(False)
+        actor.action_head = torch.nn.Linear(4, 2)
+        actor.value_head = torch.nn.Linear(4, 1)
+        actor.register_buffer("counter", torch.tensor(5))
+        actor.register_buffer("scratch", torch.zeros(1), persistent=False)
+        rollout = copy.deepcopy(actor).bfloat16()
+        original = _backbone_digest(actor.backbone)
+        with torch.no_grad():
+            actor.action_head.weight.add_(0.0253)
+            actor.value_head.bias.add_(0.197)
+            actor.counter.add_(1)
+        reference = copy.deepcopy(rollout)
+        reference.load_state_dict(actor.state_dict())
+        names = collect_param_names_need_sync(actor)
+        state = _rollout_tensors(actor, names)
+        self.assertEqual(
+            set(state),
+            {
+                "action_head.weight",
+                "action_head.bias",
+                "value_head.weight",
+                "value_head.bias",
+                "counter",
+            },
+        )
+        sync = BucketWeightSyncer(
+            bucket_size=8, bucket_dtype="bf16", bucket_device="cpu"
+        )
+        queue = asyncio.Queue()
+
+        async def transfer():
+            await sync.init_sender(state, names, queue.put)
+            await sync.sync(state, queue.put, version=3)
+            return await sync.apply(rollout, queue.get)
+
+        self.assertEqual(asyncio.run(transfer()), 3)
+        for key, tensor in reference.state_dict().items():
+            self.assertTrue(torch.equal(tensor, rollout.state_dict()[key]))
+        self.assertEqual(original, _backbone_digest(actor.backbone))
+        actor.backbone.weight.add_(1)
+        self.assertNotEqual(original, _backbone_digest(actor.backbone))
+
+    def test_two_stage_oven_routing_and_persistent_resets(self):
+        import asyncio
+
+        from rlinf.utils.env_helpers import SmoothInterveneController
+        from rlinf.workers.env.env_worker import EnvWorker
+
+        barrier = threading.Barrier(2, timeout=3)
+
+        class Pool:
+            def __init__(self, stage):
+                self.state = stage * 100
+                self.boundaries = 0
+
+            def obs(self):
+                return {"states": torch.tensor([[self.state]])}
+
+            def chunk_step(self, actions):
+                barrier.wait()  # Fails if the two pools are stepped serially.
+                assert actions.item() == self.state
+                self.state += 1
+                end = self.state == 1
+                info = {"executed_mask": torch.ones(1, 1, dtype=torch.bool)}
+                if end:
+                    info.update(
+                        final_observation=self.obs(), final_info={"episode": {}}
+                    )
+                    self.state = 10
+                done = torch.tensor([[end]])
+                return [self.obs()], done.float(), done, torch.zeros_like(done), [info]
+
+            def update_reset_state_ids(self):
+                self.boundaries += 1
+
+        env = object.__new__(EnvWorker)
+        env.cfg = OmegaConf.create(
+            {
+                "rollout": {"group_name": "rollout"},
+                "env": {
+                    "train": {
+                        "env_type": "r2s2r_oven",
+                        "subproc_workers": 2,
+                        "auto_reset": True,
+                        "video_cfg": {"save_video": False},
+                    }
+                },
+            }
+        )
+        env.model_cfg = OmegaConf.create(
+            {"model_type": "gr00t_n1d7", "num_action_chunks": 1, "action_dim": 1}
+        )
+        env.rollout_epoch = env.stage_num = env.n_train_chunk_steps = 2
+        env.train_num_envs_per_stage = env.train_batch_size = 1
+        env.env_list = [Pool(stage) for stage in range(2)]
+        env.last_obs_list = [pool.obs() for pool in env.env_list]
+        env.last_intervened_info_list = [(None, None)] * 2
+        env._prefetched_train_bootstrap = None
+        env._trajectory_step = env._rank = 0
+        env._timer_metrics = {}
+        env._accelerator_type = None
+        env.env_decoupled_mode = env.use_external_reward_model = (
+            env.enable_online_lerobot
+        ) = False
+        env.smooth_intervene = SmoothInterveneController(2, 1, 1, 1)
+        requests = []
+        actions = {}
+
+        def send(*, data, tag, route_key, **kwargs):
+            if not data.is_last:
+                assert route_key not in actions
+                actions[route_key] = data.obs["states"]
+            requests.append((tag, route_key, data))
+
+        env.send_to = send
+        env.recv_from = lambda route_key, **kwargs: actions.pop(route_key)
+        asyncio.run(
+            EnvWorker._run_interact_once.__wrapped__(
+                env, None, None, None, cooperative_yield=False
+            )
+        )
+        self.assertFalse(actions)
+        self.assertEqual([k for _, k, _ in requests], [0, 1] * 6)
+        self.assertEqual(
+            [d.obs["states"].item() for _, _, d in requests],
+            [0, 100, 10, 101, 11, 102, 11, 102, 12, 103, 13, 104],
+        )
+        for i, (tag, stage, data) in enumerate(requests):
+            epoch, chunk = divmod(i // 2, 3)
+            self.assertEqual(tag, "policy_final" if chunk == 2 else "policy")
+            if chunk:
+                part = data.env_parts[0]
+                key = part.sources[0].key
+                self.assertEqual(
+                    (key.epoch_id, key.stage_id, key.chunk_id),
+                    (epoch, stage, chunk - 1),
+                )
+                self.assertEqual(part.initial_transition is not None, chunk == 1)
+        self.assertEqual(requests[2][2].env_parts[0].next_obs["states"].item(), 1)
+        self.assertEqual([pool.boundaries for pool in env.env_list], [2, 2])
 
 
 if __name__ == "__main__":

@@ -24,7 +24,10 @@ from rlinf.scheduler import Channel, CommMapper, Worker
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import compute_rollout_metrics
 from rlinf.utils.utils import unpack_batch
-from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+from rlinf.workers.actor.embodied_fsdp_actor_worker import (
+    EmbodiedFSDPActor,
+    _materialize_metrics,
+)
 
 
 @dataclass
@@ -109,6 +112,8 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
 
         self.model.train()
 
+        self._sft_wait = 0.0
+        self._sft_misses = 0
         metrics: dict[str, list[float]] = {}
         global_batches: dict[int, deque[GlobalBatchState]] = defaultdict(deque)
         current_global_batch: list[dict[str, torch.Tensor]] = []
@@ -185,6 +190,8 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
             received_rollout_micro_batches,
             rollout_metric_batch,
         )
+        if self._sft_steps is not None:
+            _materialize_metrics(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG

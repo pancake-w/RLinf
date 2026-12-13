@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
+import importlib.util
 import pathlib
 import pkgutil
 
@@ -30,4 +30,6 @@ def import_all_tasks():
         pass
 
 
-import_all_tasks()
+# Oven IPC utilities are also used on hosts without a simulator installation.
+if importlib.util.find_spec("mani_skill") is not None:
+    import_all_tasks()

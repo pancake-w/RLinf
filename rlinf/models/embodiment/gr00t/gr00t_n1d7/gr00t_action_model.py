@@ -16,6 +16,7 @@ import json
 import math
 import random
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 from unittest.mock import patch
@@ -137,6 +138,47 @@ _CACHED_BACKBONE_OMITTED_INPUT_KEYS = {
     "image_grid_thw",
     "image_sizes",
 }
+
+
+class _OvenPromptCache:
+    """Reuse static Qwen text only for an identical prompt and visual token grid."""
+
+    def __init__(self, processor: Qwen3VLProcessor):
+        self.processor = processor
+        self._template_key = None
+        self._token_key = None
+
+    def apply_chat_template(self, conversation, **kwargs):
+        # GR00T sends one user message with image placeholders followed by text.
+        content = conversation[0]["content"]
+        key = (len(content), content[-1]["text"], kwargs)
+        if self._template_key != key:
+            self._template = self.processor.apply_chat_template(conversation, **kwargs)
+            self._template_key = key
+        return self._template
+
+    def __call__(self, *, text, images, return_tensors, padding):
+        key = (tuple(text), return_tensors, padding)
+        if self._token_key == key:
+            visual = self.processor.image_processor(
+                images=images, return_tensors=return_tensors
+            )
+            if torch.equal(visual["image_grid_thw"], self._grid):
+                return {**visual, **self._tokens}
+
+        result = self.processor(
+            text=text, images=images, return_tensors=return_tensors, padding=padding
+        )
+        if result.keys() == {
+            "input_ids",
+            "attention_mask",
+            "pixel_values",
+            "image_grid_thw",
+        }:
+            self._token_key = key
+            self._grid = result["image_grid_thw"]
+            self._tokens = {k: result[k] for k in ("input_ids", "attention_mask")}
+        return result
 
 
 def _resolve_env_action_dim(action_dim: int | None, valid_action_dim: int) -> int:
@@ -291,6 +333,10 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         super().__init__(config)
         self.config = config
         self.rl_config = rl_head_config
+        if rl_head_config.get("compile_dit_blocks", False):
+            # Compile inside FSDP units without changing parameter names or capturing RNG.
+            for block in self.model.transformer_blocks:
+                block.compile(options={"triton.cudagraphs": False})
         # Only set defaults if not already specified in config.
         if "noise_method" not in self.rl_config:
             self.rl_config["noise_method"] = "flow_sde"
@@ -452,23 +498,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         bsize = vl_embs.shape[0]
         device = vl_embs.device
         if isinstance(idx, int):
-            idx = torch.tensor(idx).expand(bsize)
-
-        if self.rl_config.get("noise_anneal"):
-            noise_start, noise_end, anneal_steps = self.rl_config.get(
-                "noise_params", (0.0, 0.0, 100)
-            )
-            noise_level = (
-                noise_start
-                + (noise_end - noise_start)
-                * min(getattr(self, "global_step", 0), anneal_steps)
-                / anneal_steps
-            )
-            noise_level = torch.tensor(noise_level).to(device)
-        else:
-            noise_level = torch.tensor(self.rl_config.get("noise_level", 0.5)).to(
-                device
-            )
+            idx = torch.full((bsize,), idx, dtype=torch.long, device=device)
 
         t_cont = idx.float() / float(denoise_steps)
         timesteps_tensor = (
@@ -532,7 +562,7 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         x_t_f32 = x_t.float()
         v_t_f32 = v_t.float()
         t_input = timesteps[idx]
-        delta = timesteps[idx + 1] - timesteps[idx]
+        delta = timesteps[idx + 1] - t_input
         delta = delta[:, None, None].expand_as(x_t_f32)
         t_input = t_input[:, None, None].expand_as(x_t_f32)
 
@@ -545,9 +575,19 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
             x_t_std = torch.zeros_like(t_input)
         else:
             if self.rl_config.get("noise_method") == "flow_sde":
-                noise_level_f32 = noise_level.float()
+                noise_level = self.rl_config.get("noise_level", 0.5)
+                if self.rl_config.get("noise_anneal"):
+                    start, end, steps = self.rl_config.get(
+                        "noise_params", (0.0, 0.0, 100)
+                    )
+                    noise_level = (
+                        start
+                        + (end - start)
+                        * min(getattr(self, "global_step", 0), steps)
+                        / steps
+                    )
                 sigmas = (
-                    noise_level_f32
+                    noise_level
                     * torch.sqrt(
                         (1.0 - timesteps)
                         / torch.where(timesteps == 0, timesteps[1], timesteps)
@@ -618,6 +658,33 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         values_vlm = self.value_head(value_embs)[:, 0]
         return values_vlm
 
+    def _rollout_features(self, backbone_output, action_input):
+        if hasattr(backbone_output, "backbone_features"):
+            backbone_output = self._process_backbone_output(backbone_output)
+        vl_embs = (
+            backbone_output.backbone_features
+            if hasattr(backbone_output, "backbone_features")
+            else backbone_output
+        )
+        embodiment_id = (
+            action_input.embodiment_id if hasattr(action_input, "embodiment_id") else 0
+        )
+        state_features = self._encode_state_features(action_input, embodiment_id)
+        return vl_embs, embodiment_id, state_features
+
+    def _bootstrap_values(self, backbone_output, action_input):
+        vl_embs, _, state_features = self._rollout_features(
+            backbone_output, action_input
+        )
+        # Keep the training rollout RNG stream identical across episode boundaries.
+        shape = (vl_embs.shape[0], self.action_horizon, self.model_action_dim)
+        torch.randn(size=shape, dtype=torch.float32, device=vl_embs.device)
+        for _ in range(self.num_inference_timesteps):
+            self.sample_noise(shape, vl_embs.device, dtype=torch.float32)
+        return self.get_value(
+            vl_embs, state_features, backbone_output.backbone_attention_mask
+        )[:, None]
+
     def get_rl_action(
         self,
         backbone_output: BatchFeature,
@@ -631,17 +698,9 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         per-step log-probabilities, value estimate and the sampled denoising
         indices, which the actor later replays in :meth:`forward`.
         """
-        if hasattr(backbone_output, "backbone_features"):
-            backbone_output = self._process_backbone_output(backbone_output)
-        vl_embs = (
-            backbone_output.backbone_features
-            if hasattr(backbone_output, "backbone_features")
-            else backbone_output
+        vl_embs, embodiment_id, state_features = self._rollout_features(
+            backbone_output, action_input
         )
-        embodiment_id = (
-            action_input.embodiment_id if hasattr(action_input, "embodiment_id") else 0
-        )
-        state_features = self._encode_state_features(action_input, embodiment_id)
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
         x_t = torch.randn(
@@ -653,35 +712,35 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         chains = [x_t]
         log_probs = []
 
-        if self.rl_config.get("joint_logprob"):
-            initial_log_prob = self.get_logprob_norm(
-                x_t, torch.zeros_like(x_t), torch.ones_like(x_t)
+        joint_logprob = self.rl_config.get("joint_logprob")
+        if joint_logprob:
+            log_probs.append(
+                self.get_logprob_norm(x_t, torch.zeros_like(x_t), torch.ones_like(x_t))
             )
-            log_probs.append(initial_log_prob)
 
         num_steps = self.num_inference_timesteps
-        if mode == "train":
-            stochastic_step = str(self.rl_config.get("stochastic_denoise_step", "random"))
-            if self.rl_config.get("joint_logprob") or stochastic_step == "joint":
-                denoise_inds = torch.arange(num_steps, device=device)
-            elif stochastic_step == "last":
-                # Positive-variance 16x7 Gaussian final pre-decode transition on 100% of chunks.
-                denoise_inds = torch.full(
-                    (num_steps,), num_steps - 1, dtype=torch.long, device=device
-                )
-            else:
-                rand_idx = random.randint(0, num_steps - 1)
-                denoise_inds = torch.full(
-                    (num_steps,), rand_idx, dtype=torch.long, device=device
-                )
+        stochastic_step = self.rl_config.get("stochastic_denoise_step", "random")
+        all_steps = mode == "train" and (joint_logprob or stochastic_step == "joint")
+        if all_steps:
+            scored_step = 0
+            denoise_inds = torch.arange(num_steps, device=device)
         else:
-            denoise_inds = torch.full((num_steps,), -1, dtype=torch.long, device=device)
+            scored_step = num_steps - 1
+            if mode == "train" and stochastic_step != "last":
+                scored_step = random.randint(0, num_steps - 1)
+            denoise_inds = torch.full(
+                (num_steps,),
+                scored_step if mode == "train" else -1,
+                dtype=torch.long,
+                device=device,
+            )
         denoise_inds = denoise_inds.unsqueeze(0).repeat(batch_size, 1)
 
         for idx in range(num_steps):
-            # Stochastic noise is injected only on the sampled denoising index;
-            # all other steps follow the deterministic ("eval") transition.
-            step_mode = "train" if idx == denoise_inds[0][idx] else "eval"
+            # The sampled index is shared across this rollout microbatch. Keep the
+            # branch on the host and preserve every RNG draw, including zero-std steps.
+            stochastic = mode == "train" and (all_steps or idx == scored_step)
+            step_mode = "train" if stochastic else "eval"
             x_t_mean, x_t_std = self.sample_mean_var_val(
                 vl_embs=vl_embs,
                 idx=idx,
@@ -696,29 +755,28 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
 
             x_t = (
                 x_t_mean
-                + self.sample_noise(x_t_mean.shape, device, dtype=torch.float32) * x_t_std
+                + self.sample_noise(x_t_mean.shape, device, dtype=torch.float32)
+                * x_t_std
             )
-            log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
-
             chains.append(x_t)
-            log_probs.append(log_prob)
+            if joint_logprob or idx == scored_step:
+                log_probs.append(self.get_logprob_norm(x_t, x_t_mean, x_t_std))
 
         x_0 = x_t
         chains = torch.stack(chains, dim=1)
-        log_probs_all = torch.stack(log_probs, dim=1)[
-            :, :, : self.action_chunk, : self.env_action_dim
-        ]
-        # Reduce denoising-step axis so rollout prev_logprobs matches RLinf's canonical
-        # [B, C, D] contract (required by TrajectoryStep.from_parts executed_mask and
-        # recompute_prev_logprobs).
-        if self.rl_config.get("joint_logprob"):
-            prev_logprobs = log_probs_all.mean(dim=1).float()
-        elif mode == "train":
-            prev_logprobs = log_probs_all[
-                torch.arange(batch_size, device=device), denoise_inds[:, 0]
-            ].float()
+        if joint_logprob:
+            prev_logprobs = (
+                torch.stack(log_probs, dim=1)[
+                    :, :, : self.action_chunk, : self.env_action_dim
+                ]
+                .mean(dim=1)
+                .float()
+            )
         else:
-            prev_logprobs = log_probs_all[:, -1].float()
+            prev_logprobs = log_probs[0][
+                :, : self.action_chunk, : self.env_action_dim
+            ].contiguous()
+
         if compute_values and self.rl_config.get("add_value_head", False):
             attn_mask = (
                 backbone_output.backbone_attention_mask
@@ -755,17 +813,9 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         denoising chain sampled during rollout it evaluates the current policy's
         log-probability of each recorded transition.
         """
-        if hasattr(backbone_output, "backbone_features"):
-            backbone_output = self._process_backbone_output(backbone_output)
-        vl_embs = (
-            backbone_output.backbone_features
-            if hasattr(backbone_output, "backbone_features")
-            else backbone_output
+        vl_embs, embodiment_id, state_features = self._rollout_features(
+            backbone_output, action_input
         )
-        embodiment_id = (
-            action_input.embodiment_id if hasattr(action_input, "embodiment_id") else 0
-        )
-        state_features = self._encode_state_features(action_input, embodiment_id)
         batch_size = vl_embs.shape[0]
 
         chains_log_probs = []
@@ -1141,6 +1191,31 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             )
         return enabled
 
+    def _action_input_dtype(self) -> torch.dtype:
+        # A separately wrapped frozen Qwen may still expose FP32 master parameters
+        # when the FSDP root has already cast the action head to BF16.
+        vlln = getattr(self.action_head, "vlln", None)
+        return vlln.weight.dtype if hasattr(vlln, "weight") else self.compute_dtype
+
+    def prepare_input(self, inputs: dict) -> tuple[BatchFeature, BatchFeature]:
+        """Keep collated Oven inputs in the action head's forward dtype."""
+        if (
+            self.obs_converter_type != "r2s2r_oven"
+            or "vlm_content" in inputs
+            or self.dtype == self._action_input_dtype()
+        ):
+            return super().prepare_input(inputs)
+
+        dtype = self._action_input_dtype()
+        device = self.device
+        batch = {
+            key: value.to(
+                device=device, dtype=dtype if value.is_floating_point() else value.dtype
+            )
+            for key, value in inputs.items()
+        }
+        return self.backbone.prepare_input(batch), self.action_head.prepare_input(batch)
+
     def _prepare_action_inputs_only(
         self,
         inputs: dict[str, Any],
@@ -1151,7 +1226,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         """Mirror Gr00tN1d7.prepare_input for action_head inputs without backbone fields."""
         action_inputs = self.action_head.prepare_input(inputs)
         dev = self.device if device is None else device
-        dt = self.dtype if dtype is None else dtype
+        dt = self._action_input_dtype() if dtype is None else dtype
         out = {}
         for k, v in action_inputs.items():
             if torch.is_tensor(v):
@@ -1172,22 +1247,30 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         """
         del kwargs
         device = next(self.parameters()).device
-        raw = data["inputs"] if (isinstance(data, (dict, BatchFeature)) and "inputs" in data and isinstance(data["inputs"], dict)) else data
+        raw = data["inputs"] if isinstance(data.get("inputs"), dict) else data
         batch: dict[str, Any] = {}
         for key, value in raw.items():
             if torch.is_tensor(value):
-                t = value.to(device=device)
+                t = value.to(device=device, non_blocking=True)
                 if t.dtype == torch.float32:
                     t = t.to(dtype=self.compute_dtype)
                 batch[key] = t
             else:
                 batch[key] = value
-        backbone_inputs, action_inputs = self.prepare_input(batch)
-        if self._backbone_is_strictly_frozen():
+        frozen = self._backbone_is_strictly_frozen()
+        cache = data.get("vlm_cache")
+        if cache is not None:
+            if not frozen:
+                raise ValueError(
+                    "SFT feature caching requires a strictly frozen backbone."
+                )
+            action_inputs = self._prepare_action_inputs_only(batch)
             with torch.no_grad():
-                backbone_outputs = self.backbone(backbone_inputs)
+                backbone_outputs = BatchFeature(data=cache.resolve(self, batch))
         else:
-            backbone_outputs = self.backbone(backbone_inputs)
+            backbone_inputs, action_inputs = self.prepare_input(batch)
+            with torch.no_grad() if frozen else nullcontext():
+                backbone_outputs = self.backbone(backbone_inputs)
         action_outputs = Gr00tN1d7ActionHead.forward(
             self.action_head, backbone_outputs, action_inputs
         )
@@ -1204,12 +1287,11 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     ) -> dict[str, Any]:
         """Actor forward pass: recompute log-probs/values from cached rollouts."""
         normalized_input = _normalize_gr00t_forward_inputs(forward_inputs)
-        self._assert_oven_exact_token_length(normalized_input)
+        self._assert_oven_exact_token_length(forward_inputs)
         normalized_input = _canonicalize_gr00t_text_forward_inputs(
             normalized_input,
             getattr(self, "padding_value", 0),
         )
-        self._assert_oven_exact_token_length(forward_inputs)
 
         chains = forward_inputs["chains"]
         denoise_inds = forward_inputs["denoise_inds"]
@@ -1219,19 +1301,25 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             for k, v in forward_inputs.items()
             if k.startswith(_CACHED_BACKBONE_PREFIX) and torch.is_tensor(v)
         }
-        if cached_backbone_tensors:
+        if cached_backbone_tensors or self.action_head.rl_config.get(
+            "cache_frozen_backbone_features", False
+        ):
+            missing = {
+                "backbone_features",
+                "backbone_attention_mask",
+                "image_mask",
+            } - cached_backbone_tensors.keys()
+            if missing:
+                raise ValueError(
+                    f"Expected cached frozen backbone outputs for PPO, missing {sorted(missing)}."
+                )
             if not self._backbone_is_strictly_frozen():
                 raise ValueError(
                     "Received cached frozen backbone features in default_forward, but "
                     "backbone is not strictly frozen."
                 )
             device = chains.device
-            vlln = getattr(self.action_head, "vlln", None)
-            target_dtype = (
-                vlln.weight.dtype
-                if (vlln is not None and hasattr(vlln, "weight"))
-                else self.compute_dtype
-            )
+            target_dtype = self._action_input_dtype()
             bk_data = {}
             for k, v in cached_backbone_tensors.items():
                 if torch.is_floating_point(v):
@@ -1348,7 +1436,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         return sub
 
     @classmethod
-    def _concat_rollout_values(cls, vals: list[Any]) -> Any:
+    def _concat_rollout_values(cls, vals: list[Any] | tuple[Any, ...]) -> Any:
         first = vals[0]
         if torch.is_tensor(first):
             return torch.cat(vals, dim=0)
@@ -1366,15 +1454,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             return out
         return first
 
-    @torch.no_grad()
-    def predict_action_batch(
-        self,
-        env_obs,
-        mode: Literal["train", "eval"] = "train",
-        **kwargs,
-    ):
-        """Rollout entry point: produce env-ready actions and RL bookkeeping."""
-        del kwargs
+    def _rollout_microbatches(self, env_obs):
         rollout_mbs = self.action_head.rl_config.get("rollout_micro_batch_size", None)
         if (
             rollout_mbs is not None
@@ -1393,18 +1473,57 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
                     bsize = len(val)
                     break
             if bsize is not None and bsize > mbs and (bsize % mbs == 0):
-                actions_parts = []
-                results_parts = []
-                for start in range(0, bsize, mbs):
-                    sub_obs = self._slice_env_obs(env_obs, start, start + mbs)
-                    act_i, res_i = self._predict_action_batch_single(sub_obs, mode=mode)
-                    actions_parts.append(act_i)
-                    results_parts.append(res_i)
-                return (
-                    self._concat_rollout_values(actions_parts),
-                    self._concat_rollout_values(results_parts),
+                return [
+                    self._slice_env_obs(env_obs, start, start + mbs)
+                    for start in range(0, bsize, mbs)
+                ]
+        return [env_obs]
+
+    @torch.no_grad()
+    def predict_action_batch(
+        self,
+        env_obs,
+        mode: Literal["train", "eval"] = "train",
+        **kwargs,
+    ):
+        """Rollout entry point: produce env-ready actions and RL bookkeeping."""
+        del kwargs
+        batches = self._rollout_microbatches(env_obs)
+        if len(batches) == 1:
+            return self._predict_action_batch_single(env_obs, mode=mode)
+        actions, results = zip(
+            *(self._predict_action_batch_single(obs, mode=mode) for obs in batches)
+        )
+        return self._concat_rollout_values(actions), self._concat_rollout_values(
+            results
+        )
+
+    @torch.no_grad()
+    def predict_value_batch(self, env_obs: dict[str, Any]) -> torch.Tensor:
+        """Bootstrap Oven rollouts with the same microbatches and RNG as acting."""
+        cfg = self.action_head.rl_config
+        if (
+            self.obs_converter_type != "r2s2r_oven"
+            or self.training
+            or self.action_head.training
+            or cfg.get("stochastic_denoise_step") != "last"
+            or cfg.get("joint_logprob")
+            or not cfg.get("add_value_head")
+            or cfg.get("action_noise_scale", 0.0) != 0.0
+        ):
+            return self.predict_action_batch(env_obs, mode="train")[1]["prev_values"]
+
+        values = []
+        for obs in self._rollout_microbatches(env_obs):
+            _, obs_copy, _ = self._prepare_rollout_observation(obs)
+            inputs = _normalize_gr00t_forward_inputs(self._rollout_inputs(obs_copy))
+            backbone_inputs, action_inputs = self.prepare_input(inputs)
+            values.append(
+                self.action_head._bootstrap_values(
+                    self.backbone(backbone_inputs), action_inputs
                 )
-        return self._predict_action_batch_single(env_obs, mode=mode)
+            )
+        return torch.cat(values, dim=0)
 
     def export_deployment_checkpoint(
         self,
@@ -1558,23 +1677,25 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         obs_copy = self._coerce_observation_values_to_numpy(obs_copy)
         return observations, obs_copy, is_batch
 
-    def _predict_normalized_action(
-        self,
-        obs_copy: dict[str, Any],
-        mode: Literal["train", "eval"],
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Run the policy and return normalized actions plus RL bookkeeping."""
+    def _rollout_inputs(self, obs_copy: dict[str, Any]) -> dict[str, Any]:
         normalized_input = self.apply_transforms(obs_copy)
         normalized_input = self._cast_float_tensors_to_compute_dtype(
             normalized_input,
             self.compute_dtype,
         )
         self._assert_oven_exact_token_length(normalized_input)
-        normalized_input = _canonicalize_gr00t_text_forward_inputs(
+        return _canonicalize_gr00t_text_forward_inputs(
             normalized_input,
             getattr(self, "padding_value", 0),
         )
 
+    def _predict_normalized_action(
+        self,
+        obs_copy: dict[str, Any],
+        mode: Literal["train", "eval"],
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Run the policy and return normalized actions plus RL bookkeeping."""
+        normalized_input = self._rollout_inputs(obs_copy)
         if mode == "eval":
             normalized_action = self._get_action_from_normalized_input(normalized_input)
             result = {
@@ -1619,7 +1740,17 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
 
     def apply_transforms(self, obs: dict) -> dict:
         """Tokenize/normalize a batched observation via the GR00T processor."""
-        return self._modality_transform.process_observation(obs, self.embodiment_tag)
+        transform = self._modality_transform
+        if self.obs_converter_type == "r2s2r_oven" and isinstance(
+            getattr(transform, "processor", None), Qwen3VLProcessor
+        ):
+            cache = getattr(self, "_oven_prompt_cache", None)
+            if cache is None or cache.processor is not transform.processor:
+                self._oven_prompt_cache = _OvenPromptCache(transform.processor)
+            # The original processor is shared with export and SFT collation.
+            transform = copy(transform)
+            transform.processor = self._oven_prompt_cache
+        return transform.process_observation(obs, self.embodiment_tag)
 
     def unapply_transforms(
         self,
@@ -1660,14 +1791,13 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
         backbone_outputs = self.backbone(backbone_inputs)
 
-        # Snapshot raw frozen VLM outputs BEFORE action_head.get_rl_action mutates
-        # backbone_outputs.backbone_features in-place via _process_backbone_output.
+        # The head replaces the BatchFeature field, leaving its raw storage intact.
         cached_backbone: dict[str, torch.Tensor] = {}
         if self._cache_frozen_backbone_enabled():
             for bk_key, bk_val in backbone_outputs.items():
                 if torch.is_tensor(bk_val):
                     cached_backbone[f"{_CACHED_BACKBONE_PREFIX}{bk_key}"] = (
-                        bk_val.detach().clone()
+                        bk_val.detach()
                     )
 
         action_head_outputs, rlinf_outputs = self.action_head.get_rl_action(
@@ -1678,9 +1808,8 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             self.validate_data(action_head_outputs, backbone_outputs, is_training=False)
         actions = actions.float()
 
-        batch_size = actions.shape[0]
         stashed_forward_inputs = {
-            key: _batchify_gr00t_forward_input(key, value, batch_size)
+            key: value
             for key, value in normalized_input.items()
             if not (cached_backbone and key in _CACHED_BACKBONE_OMITTED_INPUT_KEYS)
         }

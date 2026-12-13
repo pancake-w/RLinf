@@ -14,6 +14,7 @@
 
 import asyncio
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -428,8 +429,19 @@ class EnvWorker(Worker):
             chunk_actions = exec_actions
         env_info = {}
 
+        env = self.env_list[stage_id]
+        step_kwargs = {}
+        if (
+            self.cfg.env.train.env_type == "r2s2r_oven"
+            and not self.enable_online_lerobot
+            and not self.use_external_reward_model
+        ):
+            from rlinf.envs.sim.maniskill.r2s2r_oven_env import R2S2ROvenEnv
+
+            if isinstance(env, R2S2ROvenEnv):
+                step_kwargs["final_only"] = True
         obs_list, chunk_rewards, chunk_terminations, chunk_truncations, infos_list = (
-            self.env_list[stage_id].chunk_step(chunk_actions)
+            env.chunk_step(chunk_actions, **step_kwargs)
         )
         extracted_obs = obs_list
         infos = infos_list
@@ -1112,6 +1124,34 @@ class EnvWorker(Worker):
             decoupled_mode=self.env_decoupled_mode,
         )
 
+    async def _step_train_stages(self, input_channel: Channel, cooperative_yield: bool):
+        """Keep channel I/O ordered while independent Oven subprocess pools step."""
+        if (
+            self.stage_num > 1
+            and self.cfg.env.train.get("env_type") == "r2s2r_oven"
+            and self.cfg.env.train.get("subproc_workers", 1) > 1
+        ):
+            # Each stage already owns its subprocesses and watchdog. Only the
+            # blocking step runs on a thread, never Ray or trajectory publication.
+            with ThreadPoolExecutor(max_workers=self.stage_num) as pool:
+                pending = []
+                for stage_id in range(self.stage_num):
+                    actions = self._recv_actions(input_channel, stage_id)
+                    self.smooth_intervene.remember_actions(stage_id, actions)
+                    pending.append(
+                        pool.submit(self.env_interact_step, actions, stage_id)
+                    )
+                for stage_id, future in enumerate(pending):
+                    yield stage_id, future.result()
+            return
+
+        for stage_id in range(self.stage_num):
+            if cooperative_yield:
+                await asyncio.sleep(0)
+            actions = self._recv_actions(input_channel, stage_id)
+            self.smooth_intervene.remember_actions(stage_id, actions)
+            yield stage_id, self.env_interact_step(actions, stage_id)
+
     @Worker.timer("run_interact_once")
     async def _run_interact_once(
         self,
@@ -1145,18 +1185,10 @@ class EnvWorker(Worker):
                 await self._maybe_wait_env_delay(stage_id)
 
             for chunk_step_idx in range(self.n_train_chunk_steps):
-                for stage_id in range(self.stage_num):
-                    if cooperative_yield:
-                        await asyncio.sleep(0)
-
-                    actions = self._recv_actions(input_channel, stage_id)
-                    self.smooth_intervene.remember_actions(stage_id, actions)
-
-                    env_output, env_info, chunk_step_data = self.env_interact_step(
-                        actions,
-                        stage_id,
-                    )
-
+                async for stage_id, result in self._step_train_stages(
+                    input_channel, cooperative_yield
+                ):
+                    env_output, env_info, chunk_step_data = result
                     # LeRobot stores the observation from before each action.
                     # The env returns the frame after each action, so prepend the
                     # frame sent to the policy and drop the last post-action frame.

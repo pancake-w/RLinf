@@ -57,7 +57,9 @@ algorithm:
   entropy_type: chunk_level
 
   update_epoch: 2
-  recompute_logprobs: True
+  recompute_logprobs: False
+  verify_logprob_in_first_epoch: True
+  max_recompute_logprob_gap: 0.0
   adv_type: gae
   loss_type: actor_critic
   loss_agg_func: "token-mean"
@@ -91,6 +93,9 @@ env:
   group_name: "EnvGroup"
   train:
     total_num_envs: 256
+    samples_per_pixel: 4
+    rt_use_denoiser: null  # Preserve the calibrated renderer (OptiX).
+    subproc_shared_rgb: True
     max_episode_steps: 1200
     max_steps_per_rollout_epoch: 288
     auto_reset: True
@@ -130,6 +135,12 @@ actor:
   sft_loss_weight: 0.1
   sft_data_path: /mnt/public2/weibingwen/Documents/r2s2r/datasets/oven/20261129-1728-data-oven-oneshot32-0mm-cal-v5-r0-50/full-dataset
   sft_micro_batch_size: 2
+  # Zero matches the PPO budget. Smaller batches increase gradient variance.
+  sft_global_batch_size: 0
+  # Optional finite augmentation bank. Each pass holds one view per D0 window.
+  sft_vlm_feature_cache_dir: null
+  sft_vlm_cache_passes: 1
+  profile_update: False
   sft_num_workers: 2
   sft_task_prompt: "Place the sausage in the bowl, put the bowl inside the oven, and close the oven door."
 
@@ -166,7 +177,8 @@ actor:
       # Optional exact acceleration when VLM backbone is strictly frozen (tune_llm=false,
       # tune_visual=false): snapshot raw backbone outputs during rollout and reuse across
       # recompute_logprobs + PPO epochs (trainable vlln/projector/DiT/value_head run fresh).
-      cache_frozen_backbone_features: False
+      cache_frozen_backbone_features: True
+      compile_dit_blocks: False
       # Exact native Oven prompt+dual-camera sequence length (176 visual + 26 text = 202),
       # matching CT-20k SFT, Aux-SFT, and serve_groot.py deployment bit-for-bit (0.0 diff).
       # Avoids unmasked right-padding drift in vl_self_attention (pad=570 shifted actions by 16.7 mm)
@@ -187,6 +199,7 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "full_shard"
+    wrap_policy: null  # p6k can wrap Qwen3Backbone as one frozen unit.
     gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
     use_orig_params: True
@@ -200,6 +213,11 @@ actor:
       # Keep cached FP32 chains & prev_logprobs in FP32 across FSDP boundary so PPO replay stays < 1e-3!
       cast_forward_inputs: False
       cast_root_forward_inputs: False
+
+# Rollout stores BF16. Round once on the sender before transport.
+weight_syncer:
+  bucket:
+    bucket_dtype: bf16
 
 reward:
   use_reward_model: False
