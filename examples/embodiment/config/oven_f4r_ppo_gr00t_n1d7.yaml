@@ -28,6 +28,7 @@ cluster:
     actor,env,rollout: all
 
 runner:
+  colocated_single_gpu: False
   task_type: embodied
   logger:
     log_path: "../results"
@@ -179,6 +180,10 @@ actor:
       # recompute_logprobs + PPO epochs (trainable vlln/projector/DiT/value_head run fresh).
       cache_frozen_backbone_features: True
       compile_dit_blocks: False
+      gpu_vision_preprocess: False
+      compile_vlm_rollout: False
+      compile_dit_rollout: False
+      compile_mode: reduce-overhead
       # Exact native Oven prompt+dual-camera sequence length (176 visual + 26 text = 202),
       # matching CT-20k SFT, Aux-SFT, and serve_groot.py deployment bit-for-bit (0.0 diff).
       # Avoids unmasked right-padding drift in vl_self_attention (pad=570 shifted actions by 16.7 mm)

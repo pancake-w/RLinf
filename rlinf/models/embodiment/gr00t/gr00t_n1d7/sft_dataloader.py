@@ -29,6 +29,7 @@ import random
 import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -419,7 +420,33 @@ class _FeatureBank:
             )
 
 
-class _FeatureSampler(DistributedSampler):
+class _WindowSampler(DistributedSampler):
+    """Resume the consumed window order independently of worker prefetch."""
+
+    _skip = 0
+
+    def seek(self, windows: int, batch_size: int) -> None:
+        usable = self.num_samples // batch_size * batch_size
+        if not usable or windows % batch_size:
+            raise ValueError(
+                f"Cannot resume {windows} windows with {batch_size=}, {usable=}"
+            )
+        epoch, offset = divmod(windows, usable)
+        self.set_epoch(epoch)
+        self._skip = offset
+
+    def set_epoch(self, epoch: int) -> None:
+        super().set_epoch(epoch)
+        self._skip = 0
+
+    def __iter__(self):
+        return islice(super().__iter__(), self._skip, None)
+
+    def __len__(self):
+        return self.num_samples - self._skip
+
+
+class _FeatureSampler(_WindowSampler):
     """Send the augmentation pass with each index, including to persistent workers."""
 
     def __iter__(self):
@@ -650,7 +677,7 @@ def create_gr00t_aux_sft_dataloader(
         raw_frame_cache_dir=raw_frame_cache_dir,
         max_open_caps=max_open_caps,
     )
-    sampler_type = DistributedSampler
+    sampler_type = _WindowSampler
     collate = sft_processor.collator
     if vlm_feature_cache_dir:
         if world_size != 1:

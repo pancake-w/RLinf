@@ -466,6 +466,10 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             sampler.set_epoch(1)
             self.assertEqual(sorted(sampler), [3, 4, 5])
             second_state, _ = run(sorted(sampler))
+            second_order = list(sampler)
+            sampler.seek(4, batch_size=1)
+            self.assertEqual(list(sampler), second_order[1:])
+            self.assertEqual(len(sampler), 2)
             self.assertFalse(torch.equal(first_state, second_state[[0, 2]]))
             sampler.set_epoch(2)
             self.assertEqual(sorted(sampler), [0, 1, 2])
@@ -2848,6 +2852,21 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         self.assertTrue(torch.equal(values, rollout["prev_values"]))
         self.assertTrue(torch.equal(torch.get_rng_state(), after))
 
+        torch.set_rng_state(before)
+        model.skip_terminal_values(4)
+        self.assertTrue(torch.equal(torch.get_rng_state(), after))
+
+        # Capture the real tiny GR00T DiT as one static graph without requiring
+        # a platform-specific compiler toolchain on the CPU unit-test runner.
+        head = model.action_head
+        head.rl_config["compile_dit_rollout"] = True
+        torch.set_rng_state(before)
+        _, compiled = model.predict_action_batch(obs)
+        self.assertTrue(torch.equal(torch.get_rng_state(), after))
+        torch.testing.assert_close(compiled, rollout, atol=0, rtol=0)
+        del head._compiled_denoise
+        head.rl_config["compile_dit_rollout"] = False
+
         batch = {
             "state": inputs["state"],
             "action": torch.randn(4, 16, 7),
@@ -2872,7 +2891,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         torch.set_rng_state(before)
         cached = model.sft_forward({"inputs": batch, "vlm_cache": cache})
         self.assertTrue(torch.equal(live, cached))
-        self.assertEqual(model.backbone.calls, 5)
+        self.assertEqual(model.backbone.calls, 7)
 
         # A frozen child FSDP unit still exposes FP32 outside its forward.
         model.register_parameter(

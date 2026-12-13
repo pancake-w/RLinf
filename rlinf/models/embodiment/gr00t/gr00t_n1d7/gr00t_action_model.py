@@ -333,6 +333,11 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         super().__init__(config)
         self.config = config
         self.rl_config = rl_head_config
+        if rl_head_config.get("compile_dit_rollout", False):
+            if rl_head_config.get("compile_dit_blocks", False):
+                raise ValueError("Select one DiT compiler scope")
+            # Resolve Hydra scalars before entering Dynamo.
+            self.rl_config = dict(rl_head_config)
         if rl_head_config.get("compile_dit_blocks", False):
             # Compile inside FSDP units without changing parameter names or capturing RNG.
             for block in self.model.transformer_blocks:
@@ -676,14 +681,36 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         vl_embs, _, state_features = self._rollout_features(
             backbone_output, action_input
         )
-        # Keep the training rollout RNG stream identical across episode boundaries.
-        shape = (vl_embs.shape[0], self.action_horizon, self.model_action_dim)
-        torch.randn(size=shape, dtype=torch.float32, device=vl_embs.device)
-        for _ in range(self.num_inference_timesteps):
-            self.sample_noise(shape, vl_embs.device, dtype=torch.float32)
+        self.consume_terminal_noise(vl_embs.shape[0], vl_embs.device)
         return self.get_value(
             vl_embs, state_features, backbone_output.backbone_attention_mask
         )[:, None]
+
+    def consume_terminal_noise(self, batch_size: int, device: torch.device) -> None:
+        """Match the noise stream of a terminal action request when only values are used."""
+        shape = (batch_size, self.action_horizon, self.model_action_dim)
+        torch.randn(size=shape, dtype=torch.float32, device=device)
+        for _ in range(self.num_inference_timesteps):
+            self.sample_noise(shape, device, dtype=torch.float32)
+
+    def _denoise_last(
+        self, vl_embs, embodiment_id, state_features, backbone_output, initial, noises
+    ):
+        """Trace a fixed flow chain. RNG and density evaluation stay in eager mode."""
+        chain = [initial]
+        for idx, noise in enumerate(noises):
+            mean, std = self.sample_mean_var_val(
+                vl_embs=vl_embs,
+                idx=idx,
+                x_t=chain[-1],
+                embodiment_id=embodiment_id,
+                state_features=state_features,
+                mode="train" if idx == len(noises) - 1 else "eval",
+                denoise_steps=len(noises),
+                backbone_output=backbone_output,
+            )
+            chain.append(mean + noise * std)
+        return torch.stack(chain, dim=1), mean, std
 
     def get_rl_action(
         self,
@@ -736,37 +763,62 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
             )
         denoise_inds = denoise_inds.unsqueeze(0).repeat(batch_size, 1)
 
-        for idx in range(num_steps):
-            # The sampled index is shared across this rollout microbatch. Keep the
-            # branch on the host and preserve every RNG draw, including zero-std steps.
-            stochastic = mode == "train" and (all_steps or idx == scored_step)
-            step_mode = "train" if stochastic else "eval"
-            x_t_mean, x_t_std = self.sample_mean_var_val(
-                vl_embs=vl_embs,
-                idx=idx,
-                x_t=x_t,
-                embodiment_id=embodiment_id,
-                state_features=state_features,
-                mode=step_mode,
-                denoise_steps=num_steps,
-                compute_values=compute_values,
-                backbone_output=backbone_output,
-            )
+        if self.rl_config.get("compile_dit_rollout", False):
+            if all_steps or stochastic_step != "last" or mode != "train":
+                raise ValueError(
+                    "Compiled Oven denoising requires last-step flow SDE training rollout"
+                )
+            if not hasattr(self, "_compiled_denoise"):
+                from .oven_inference import compile_static
 
-            x_t = (
-                x_t_mean
-                + self.sample_noise(x_t_mean.shape, device, dtype=torch.float32)
-                * x_t_std
+                self._compiled_denoise = compile_static(
+                    self._denoise_last,
+                    self.rl_config.get("compile_mode", "reduce-overhead"),
+                    device,
+                )
+            noises = tuple(
+                self.sample_noise(x_t.shape, device, dtype=torch.float32)
+                for _ in range(num_steps)
             )
-            chains.append(x_t)
-            if joint_logprob or idx == scored_step:
-                log_probs.append(self.get_logprob_norm(x_t, x_t_mean, x_t_std))
+            chains, mean, std = self._compiled_denoise(
+                vl_embs, embodiment_id, state_features, backbone_output, x_t, noises
+            )
+            chains = chains.clone()
+            x_0 = chains[:, -1]
+            log_probs.append(self.get_logprob_norm(x_0, mean, std))
+        else:
+            for idx in range(num_steps):
+                # The sampled index is shared across this rollout microbatch. Keep the
+                # branch on the host and preserve every RNG draw, including zero-std steps.
+                stochastic = mode == "train" and (all_steps or idx == scored_step)
+                step_mode = "train" if stochastic else "eval"
+                x_t_mean, x_t_std = self.sample_mean_var_val(
+                    vl_embs=vl_embs,
+                    idx=idx,
+                    x_t=x_t,
+                    embodiment_id=embodiment_id,
+                    state_features=state_features,
+                    mode=step_mode,
+                    denoise_steps=num_steps,
+                    compute_values=compute_values,
+                    backbone_output=backbone_output,
+                )
 
-        x_0 = x_t
-        chains = torch.stack(chains, dim=1)
+                x_t = (
+                    x_t_mean
+                    + self.sample_noise(x_t_mean.shape, device, dtype=torch.float32)
+                    * x_t_std
+                )
+                chains.append(x_t)
+                if joint_logprob or idx == scored_step:
+                    log_probs.append(self.get_logprob_norm(x_t, x_t_mean, x_t_std))
+
+            x_0 = x_t
+            chains = torch.stack(chains, dim=1)
         if joint_logprob:
             prev_logprobs = (
-                torch.stack(log_probs, dim=1)[
+                torch
+                .stack(log_probs, dim=1)[
                     :, :, : self.action_chunk, : self.env_action_dim
                 ]
                 .mean(dim=1)
@@ -1498,6 +1550,12 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             results
         )
 
+    def skip_terminal_values(self, batch_size: int) -> None:
+        """Preserve Ray rollout RNG for true terminals where GAE masks the value."""
+        micro = self.action_head.rl_config["rollout_micro_batch_size"]
+        for _ in range(batch_size // micro):
+            self.action_head.consume_terminal_noise(micro, self.device)
+
     @torch.no_grad()
     def predict_value_batch(self, env_obs: dict[str, Any]) -> torch.Tensor:
         """Bootstrap Oven rollouts with the same microbatches and RNG as acting."""
@@ -1520,7 +1578,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
             backbone_inputs, action_inputs = self.prepare_input(inputs)
             values.append(
                 self.action_head._bootstrap_values(
-                    self.backbone(backbone_inputs), action_inputs
+                    self._rollout_backbone(backbone_inputs, inputs), action_inputs
                 )
             )
         return torch.cat(values, dim=0)
@@ -1678,7 +1736,21 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         return observations, obs_copy, is_batch
 
     def _rollout_inputs(self, obs_copy: dict[str, Any]) -> dict[str, Any]:
-        normalized_input = self.apply_transforms(obs_copy)
+        config = self.action_head.rl_config
+        if config.get("compile_dit_rollout") or config.get("compile_vlm_rollout"):
+            torch.compiler.cudagraph_mark_step_begin()
+        if config.get("gpu_vision_preprocess"):
+            from .oven_inference import OvenVision
+
+            if not hasattr(self, "_oven_vision"):
+                self._oven_vision = OvenVision(
+                    self._modality_transform, self.embodiment_tag
+                )
+            normalized_input = self._oven_vision(
+                obs_copy, self.device, self.apply_transforms
+            )
+        else:
+            normalized_input = self.apply_transforms(obs_copy)
         normalized_input = self._cast_float_tensors_to_compute_dtype(
             normalized_input,
             self.compute_dtype,
@@ -1780,6 +1852,33 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         )
         return decoded
 
+    def _rollout_backbone(self, inputs, normalized):
+        config = self.action_head.rl_config
+        if not config.get("compile_vlm_rollout"):
+            return self.backbone(inputs)
+        from .oven_inference import OvenPrefill
+
+        # Compare metadata on the host, before any GPU-side data-dependent branch.
+        key = tuple(
+            normalized[k] for k in ("input_ids", "attention_mask", "image_grid_thw")
+        )
+        if not hasattr(self, "_prefill") or any(
+            not torch.equal(a, b) for a, b in zip(key, self._prefill_key)
+        ):
+            if not self._backbone_is_strictly_frozen():
+                raise ValueError("Static prefill requires a frozen Qwen3-VL backbone")
+            self._prefill = OvenPrefill(
+                self.backbone, inputs, config.get("compile_mode", "reduce-overhead")
+            )
+            self._prefill_key = tuple(t.clone() for t in key)
+        return BatchFeature(
+            data={
+                "backbone_features": self._prefill(inputs),
+                "image_mask": self._prefill.image_mask,
+                "backbone_attention_mask": inputs.attention_mask.bool(),
+            }
+        )
+
     def _get_rl_action(
         self,
         normalized_input: dict[str, Any],
@@ -1789,7 +1888,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         normalized_input = _normalize_gr00t_forward_inputs(normalized_input)
 
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
-        backbone_outputs = self.backbone(backbone_inputs)
+        backbone_outputs = self._rollout_backbone(backbone_inputs, normalized_input)
 
         # The head replaces the BatchFeature field, leaving its raw storage intact.
         cached_backbone: dict[str, torch.Tensor] = {}

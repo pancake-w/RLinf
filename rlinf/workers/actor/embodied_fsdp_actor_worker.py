@@ -130,9 +130,8 @@ def _materialize_metrics(metrics: dict) -> None:
             metrics[key] = torch.stack(values).reshape(-1).tolist()
 
 
-class EmbodiedFSDPActor(FSDPModelManager, Worker):
-    _sft_steps = None
-    _profile_events = None
+class _DistributedActor(FSDPModelManager, Worker):
+    """Distributed model lifecycle, channels and weight synchronization."""
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -537,44 +536,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         return rollout_batch
 
-    @Worker.timer("actor/compute_adv")
-    def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
-        """
-        Compute the advantages and returns.
-        """
-        if self.cfg.algorithm.adv_type == "opd":
-            self.compute_opd_teacher_logprobs()
-
-        kwargs = {
-            "task_type": self.cfg.runner.task_type,
-            "adv_type": self.cfg.algorithm.adv_type,
-            "rewards": self.rollout_batch["rewards"],
-            "dones": self.rollout_batch["dones"],
-            "values": self.rollout_batch.get("prev_values", None),
-            "prev_logprobs": self.rollout_batch.get("prev_logprobs", None),
-            "teacher_logprobs": self.rollout_batch.get("teacher_logprobs", None),
-            "num_action_chunks": self.cfg.actor.model.num_action_chunks,
-            "gamma": self.cfg.algorithm.get("gamma", 1),
-            "gae_lambda": self.cfg.algorithm.get("gae_lambda", 1),
-            "group_size": self.cfg.algorithm.get("group_size", 8),
-            "reward_type": self.cfg.algorithm.reward_type,
-            "loss_mask": self.rollout_batch.get("loss_mask", None),
-            "loss_mask_sum": self.rollout_batch.get("loss_mask_sum", None),
-            "advantage_mode": self.cfg.algorithm.get("advantage_mode", None),
-        }
-
-        advantages_and_returns = calculate_adv_and_returns(**kwargs)
-
-        self.rollout_batch.update(advantages_and_returns)
-        if kwargs["loss_mask"] is not None:
-            self.rollout_batch.update({"loss_mask": kwargs["loss_mask"]})
-        if kwargs["loss_mask_sum"] is not None:
-            self.rollout_batch.update({"loss_mask_sum": kwargs["loss_mask_sum"]})
-
-        rollout_metrics = compute_rollout_metrics(self.rollout_batch)
-        rollout_metrics.update(self._group_success_metrics)
-        return rollout_metrics
-
     @Worker.timer("actor/compute_opd_teacher_logprobs")
     def compute_opd_teacher_logprobs(self) -> None:
         assert self.rollout_batch.get("teacher_logprobs", None) is None, (
@@ -760,6 +721,51 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self._opd_teacher_model = teacher_model
         return self._opd_teacher_model
 
+
+class EmbodiedPPO:
+    """Shared GAE, loss, replay checks and optimizer schedule for embodied actors."""
+
+    _distributed = False
+    _sft_steps = None
+    _profile_events = None
+
+    def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
+        """
+        Compute the advantages and returns.
+        """
+        if self.cfg.algorithm.adv_type == "opd":
+            self.compute_opd_teacher_logprobs()
+
+        kwargs = {
+            "task_type": self.cfg.runner.task_type,
+            "adv_type": self.cfg.algorithm.adv_type,
+            "rewards": self.rollout_batch["rewards"],
+            "dones": self.rollout_batch["dones"],
+            "values": self.rollout_batch.get("prev_values", None),
+            "prev_logprobs": self.rollout_batch.get("prev_logprobs", None),
+            "teacher_logprobs": self.rollout_batch.get("teacher_logprobs", None),
+            "num_action_chunks": self.cfg.actor.model.num_action_chunks,
+            "gamma": self.cfg.algorithm.get("gamma", 1),
+            "gae_lambda": self.cfg.algorithm.get("gae_lambda", 1),
+            "group_size": self.cfg.algorithm.get("group_size", 8),
+            "reward_type": self.cfg.algorithm.reward_type,
+            "loss_mask": self.rollout_batch.get("loss_mask", None),
+            "loss_mask_sum": self.rollout_batch.get("loss_mask_sum", None),
+            "advantage_mode": self.cfg.algorithm.get("advantage_mode", None),
+        }
+
+        advantages_and_returns = calculate_adv_and_returns(**kwargs)
+
+        self.rollout_batch.update(advantages_and_returns)
+        if kwargs["loss_mask"] is not None:
+            self.rollout_batch.update({"loss_mask": kwargs["loss_mask"]})
+        if kwargs["loss_mask_sum"] is not None:
+            self.rollout_batch.update({"loss_mask_sum": kwargs["loss_mask_sum"]})
+
+        rollout_metrics = compute_rollout_metrics(self.rollout_batch)
+        rollout_metrics.update(self._group_success_metrics)
+        return rollout_metrics
+
     def _build_sft_data_loader(self):
         if SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.OPENPI:
             repo_id = resolve_lerobot_repo_id(self.cfg.actor.get("sft_data_path"))
@@ -848,8 +854,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if cache_dir
                 else None,
             )
+            if not self._distributed and self.sft_windows:
+                self.sft_sampler.seek(self.sft_windows, self.data_loader.batch_size)
             self.sft_iterator = iter(self.data_loader)
-            self.train_epoch = 0
+            self.train_epoch = self.sft_sampler.epoch
             self.sft_loss_weight = float(self.cfg.actor.get("sft_loss_weight", 0.1))
         else:
             raise KeyError(
@@ -953,7 +961,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if self._profile_events is None:
             yield
             return
-        backbone = self.model.module.backbone
+        backbone = getattr(self.model, "module", self.model).backbone
         start = self.torch_platform.Event(enable_timing=True)
         end = self.torch_platform.Event(enable_timing=True)
 
@@ -1005,8 +1013,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             },
         )
 
-    @Worker.timer("run_training")
-    def run_training(self) -> None:
+    def run_training(self) -> dict:
         """
         Run the training process using the received rollout batch.
         """
@@ -1090,7 +1097,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 assert (
                     train_global_batch_size
                     == self.cfg.actor.global_batch_size
-                    // torch.distributed.get_world_size()
+                    // self._world_size
                 )
                 assert train_global_batch_size % self.cfg.actor.micro_batch_size == 0, (
                     f"{train_global_batch_size=}, {self.cfg.actor.micro_batch_size}"
@@ -1135,7 +1142,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         first_epoch_lp_acc, metrics
                     )
 
-                if self._sft_steps is None:
+                if self._sft_steps is None and self._distributed:
                     self.torch_platform.empty_cache()
                 with self._measure_phase("optimizer"):
                     grad_norm, lr_list = self.optimizer_step()
@@ -1197,7 +1204,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         # put LR scheduler step here
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
-        clear_memory()
+        if self._distributed:
+            clear_memory()
         if self._sft_steps is not None:
             _materialize_metrics(metrics)
         if self._profile_events is not None:
@@ -1219,9 +1227,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 metrics["actor/sft_vlm_misses"] = [self._sft_misses]
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
-        mean_metric_dict = all_reduce_dict(
-            mean_metric_dict, op=torch.distributed.ReduceOp.AVG
-        )
+        if self._distributed:
+            mean_metric_dict = all_reduce_dict(
+                mean_metric_dict, op=torch.distributed.ReduceOp.AVG
+            )
         mean_metric_dict["actor/ppo_chunks"] = float(rollout_size * self._world_size)
         mean_metric_dict["actor/opt_steps_in_update"] = float(opt_steps_in_update)
         if self.enable_sft_co_train:
@@ -1232,9 +1241,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 sft_win_total = float(t_win.item())
             mean_metric_dict["actor/sft_consumed_windows"] = sft_win_total
         if explained_variance_stats:
-            reduced_stats = all_reduce_dict(
-                explained_variance_stats, op=torch.distributed.ReduceOp.SUM
-            )
+            reduced_stats = explained_variance_stats
+            if self._distributed:
+                reduced_stats = all_reduce_dict(
+                    explained_variance_stats, op=torch.distributed.ReduceOp.SUM
+                )
             mean_metric_dict[CRITIC_EXPLAINED_VARIANCE_KEY] = (
                 compute_critic_explained_variance_from_stats(reduced_stats).item()
             )
@@ -1576,3 +1587,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if len(lr_list) > 1:
             metric_data["critic/lr"] = lr_list[1]
         append_to_dict(metrics, metric_data)
+
+
+class EmbodiedFSDPActor(EmbodiedPPO, _DistributedActor):
+    _distributed = True
+
+    @Worker.timer("actor/compute_adv")
+    def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
+        return super().compute_advantages_and_returns()
+
+    @Worker.timer("run_training")
+    def run_training(self) -> dict:
+        return super().run_training()
