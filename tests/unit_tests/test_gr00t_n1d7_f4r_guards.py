@@ -386,113 +386,21 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             runner = EmbodiedRunner(cfg=cfg, actor=actor, rollout=rollout, env=env)
         return runner, env, actor, exp_name
 
-    def test_sft_feature_bank_k_pass_mixed_replay_and_integrity(self):
-        from torch.utils.data import default_collate
-
+    def test_sft_resume_skips_consumed_windows_and_dropped_tail(self):
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
-            _FeatureBank,
-            _FeatureCollator,
-            _FeatureDataset,
-            _FeatureSampler,
+            _WindowSampler,
         )
 
-        class AugmentedWindows:
-            def __init__(self):
-                self.calls = []
-
-            def __len__(self):
-                return 3
-
-            def __getitem__(self, idx):
-                self.calls.append(idx)
-                value = idx + torch.rand(1)
-                return {
-                    "state": value,
-                    "action": value + 2,
-                    "action_mask": torch.ones_like(value),
-                    "embodiment_id": 7,
-                    "pixel_values": value,
-                    "attention_mask": torch.ones(202, dtype=torch.long),
-                }
-
-        class FrozenVLM:
-            compute_dtype = torch.bfloat16
-
-            def __init__(self):
-                self.calls = []
-
-            def prepare_input(self, data):
-                return data, None
-
-            def backbone(self, inputs):
-                pixels = inputs["pixel_values"]
-                self.calls.append(len(pixels))
-                return {
-                    "backbone_features": pixels[:, None].expand(-1, 202, 2048),
-                    "backbone_attention_mask": inputs["attention_mask"].bool(),
-                    "image_mask": inputs["attention_mask"].bool(),
-                }
-
-        with tempfile.TemporaryDirectory() as td:
-            directory = Path(td)
-            manifest = {"passes": 2, "prompt": "oven"}
-            bank = _FeatureBank.open(directory, manifest)
-            ds = _FeatureDataset(AugmentedWindows(), bank, passes=2)
-            sampler = _FeatureSampler(ds, num_replicas=1, rank=0)
-            collate = _FeatureCollator(
-                bank, lambda rows: {"inputs": default_collate(rows)}
-            )
-            vlm = FrozenVLM()
-
-            def run(slots):
-                data = collate([ds[i] for i in slots])
-                batch = data["inputs"]
-                features = data["vlm_cache"].resolve(vlm, batch)
-                torch.testing.assert_close(
-                    features["backbone_features"][:, 0],
-                    batch["state"].bfloat16().expand(-1, 2048),
-                    rtol=0,
-                    atol=0,
-                )
-                self.assertTrue(torch.equal(batch["action"], batch["state"] + 2))
-                return batch["state"], features["backbone_features"]
-
-            before = torch.get_rng_state()
-            first_state, first = run([0, 2])
-            self.assertTrue(torch.equal(before, torch.get_rng_state()))
-            state, mixed = run([2, 1, 0])
-            self.assertTrue(torch.equal(first_state, state[[2, 0]]))
-            self.assertTrue(torch.equal(first, mixed[[2, 0]]))
-            sampler.set_epoch(1)
-            self.assertEqual(sorted(sampler), [3, 4, 5])
-            second_state, _ = run(sorted(sampler))
-            second_order = list(sampler)
-            sampler.seek(4, batch_size=1)
-            self.assertEqual(list(sampler), second_order[1:])
-            self.assertEqual(len(sampler), 2)
-            self.assertFalse(torch.equal(first_state, second_state[[0, 2]]))
-            sampler.set_epoch(2)
-            self.assertEqual(sorted(sampler), [0, 1, 2])
-            replay_state, replay = run(sorted(sampler))
-            self.assertTrue(torch.equal(state, replay_state.flip(0)))
-            self.assertTrue(torch.equal(mixed, replay.flip(0)))
-            self.assertEqual(vlm.calls, [2, 1, 3])
-            self.assertEqual(len(ds.dataset.calls), 6)
-            collate.state_dropout_prob = 1.0
-            dropped = collate([ds[0]])["inputs"]["state"]
-            self.assertEqual(dropped.count_nonzero().item(), 0)
-            self.assertTrue(torch.equal(ds[0][1]["state"], first_state[0]))
-            collate.state_dropout_prob = 0.0
-            with self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
-                _FeatureBank.open(directory, {**manifest, "prompt": "changed"})
-            row = directory / "0.safetensors"
-            row.unlink()
-            rebuilt, _ = run([0])
-            self.assertTrue(torch.equal(rebuilt, first_state[:1]))
-            payload = row.read_bytes()
-            row.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
-            with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
-                ds[0]
+        sampler = _WindowSampler(range(11), num_replicas=1, rank=0, seed=42)
+        loader = torch.utils.data.DataLoader(
+            sampler.dataset, batch_size=4, sampler=sampler, drop_last=True
+        )
+        sampler.set_epoch(1)
+        expected = list(loader)
+        sampler.seek(12, batch_size=4)
+        torch.testing.assert_close(list(loader), expected[1:])
+        sampler.set_epoch(2)
+        self.assertEqual(len(list(loader)), 2)
 
     def test_restart_at_step50_blocks_until_valid_approval(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2738,9 +2646,6 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
 
     def test_oven_feature_replay_and_terminal_values(self):
         from rlinf.models.embodiment.gr00t.gr00t_n1d7 import gr00t_action_model as gam
-        from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft_dataloader import (
-            _FeatureBatch,
-        )
 
         class TinyBackbone(torch.nn.Module):
             calls = 0
@@ -2856,42 +2761,16 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         model.skip_terminal_values(4)
         self.assertTrue(torch.equal(torch.get_rng_state(), after))
 
-        # Capture the real tiny GR00T DiT as one static graph without requiring
-        # a platform-specific compiler toolchain on the CPU unit-test runner.
-        head = model.action_head
-        head.rl_config["compile_dit_rollout"] = True
-        torch.set_rng_state(before)
-        _, compiled = model.predict_action_batch(obs)
-        self.assertTrue(torch.equal(torch.get_rng_state(), after))
-        torch.testing.assert_close(compiled, rollout, atol=0, rtol=0)
-        del head._compiled_denoise
-        head.rl_config["compile_dit_rollout"] = False
-
         batch = {
             "state": inputs["state"],
             "action": torch.randn(4, 16, 7),
             "action_mask": torch.ones(4, 16, 7),
             "embodiment_id": inputs["embodiment_id"],
         }
-        cache = _FeatureBatch(
-            bank=None,
-            slots=list(range(4)),
-            missing=[],
-            live={},
-            hits={
-                k.removeprefix("_cached_backbone_"): v
-                for k, v in inputs.items()
-                if k.startswith("_cached_backbone_")
-            },
-        )
-        before = torch.get_rng_state()
-        live = model.sft_forward(
-            {**batch, "pixel_values": torch.from_numpy(obs["image"])}
-        )
-        torch.set_rng_state(before)
-        cached = model.sft_forward({"inputs": batch, "vlm_cache": cache})
-        self.assertTrue(torch.equal(live, cached))
-        self.assertEqual(model.backbone.calls, 7)
+        calls = model.backbone.calls
+        loss = model.sft_forward({**batch, "pixel_values": torch.from_numpy(obs["image"])})
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(model.backbone.calls, calls + 1)
 
         # A frozen child FSDP unit still exposes FP32 outside its forward.
         model.register_parameter(
@@ -2909,10 +2788,6 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         self.assertEqual(
             model._prepare_action_inputs_only(batch).state.dtype, torch.bfloat16
         )
-
-        model.config.tune_visual = True
-        with self.assertRaisesRegex(ValueError, "strictly frozen"):
-            model.sft_forward({"inputs": batch, "vlm_cache": cache})
 
     def test_abort_during_recovery_save_ancestor_tracking_and_ordinary_scope(self):
         """Regression tests for Astra Round-2 Findings 1 & 2 and ordinary-run scope isolation."""
@@ -3659,7 +3534,7 @@ class TestOvenTraining(unittest.TestCase):
                     "values": torch.zeros_like(prev_logprobs),
                 }
 
-        for sft_total, micro in [(0, 2), (0, 4), (4, 2), (2, 2), (8, 1)]:
+        for micro in (1, 2, 4):
             actor = object.__new__(EmbodiedFSDPActor)
             actor.cfg = OmegaConf.create(
                 {
@@ -3667,7 +3542,6 @@ class TestOvenTraining(unittest.TestCase):
                         "global_batch_size": 8,
                         "micro_batch_size": 2,
                         "sft_micro_batch_size": micro,
-                        "sft_global_batch_size": sft_total,
                         "model": {"model_type": "gr00t_n1d7", "action_dim": 1},
                     },
                     "runner": {"task_type": "embodied"},
@@ -3697,7 +3571,7 @@ class TestOvenTraining(unittest.TestCase):
             actor.sft_loss_weight = 0.1
             actor._sft_wait = 0.0
             actor._sft_steps = _sft_steps_per_optimizer_step(actor.cfg.actor, 1)
-            windows = torch.arange(1, (sft_total or 8) + 1, dtype=torch.float)
+            windows = torch.arange(1, 9, dtype=torch.float)
             actor.data_loader = torch.utils.data.DataLoader(
                 [{"action": x} for x in windows], batch_size=micro
             )
@@ -3728,7 +3602,11 @@ class TestOvenTraining(unittest.TestCase):
             torch.testing.assert_close(
                 actor.model.weight.grad, expected, rtol=0, atol=1e-6
             )
-        actor.cfg.actor.sft_global_batch_size = 7
+        actor.cfg.actor.global_batch_size = 4608
+        actor.cfg.actor.sft_micro_batch_size = 32
+        for ranks in (1, 4, 8):
+            self.assertEqual(_sft_steps_per_optimizer_step(actor.cfg.actor, ranks), 144 // ranks)
+        actor.cfg.actor.sft_micro_batch_size = 7
         with self.assertRaisesRegex(ValueError, "divisible"):
             _sft_steps_per_optimizer_step(actor.cfg.actor, 2)
 
@@ -3738,10 +3616,6 @@ class TestOvenTraining(unittest.TestCase):
 
         from rlinf.hybrid_engines.weight_syncer.bucket_syncer import BucketWeightSyncer
         from rlinf.utils.utils import collect_param_names_need_sync
-        from rlinf.workers.actor.embodied_fsdp_actor_worker import (
-            _backbone_digest,
-            _rollout_tensors,
-        )
 
         actor = torch.nn.Module()
         actor.backbone = torch.nn.Linear(3, 4).requires_grad_(False)
@@ -3750,7 +3624,6 @@ class TestOvenTraining(unittest.TestCase):
         actor.register_buffer("counter", torch.tensor(5))
         actor.register_buffer("scratch", torch.zeros(1), persistent=False)
         rollout = copy.deepcopy(actor).bfloat16()
-        original = _backbone_digest(actor.backbone)
         with torch.no_grad():
             actor.action_head.weight.add_(0.0253)
             actor.value_head.bias.add_(0.197)
@@ -3758,9 +3631,9 @@ class TestOvenTraining(unittest.TestCase):
         reference = copy.deepcopy(rollout)
         reference.load_state_dict(actor.state_dict())
         names = collect_param_names_need_sync(actor)
-        state = _rollout_tensors(actor, names)
+        state = actor.state_dict()
         self.assertEqual(
-            set(state),
+            set(names),
             {
                 "action_head.weight",
                 "action_head.bias",
@@ -3782,9 +3655,6 @@ class TestOvenTraining(unittest.TestCase):
         self.assertEqual(asyncio.run(transfer()), 3)
         for key, tensor in reference.state_dict().items():
             self.assertTrue(torch.equal(tensor, rollout.state_dict()[key]))
-        self.assertEqual(original, _backbone_digest(actor.backbone))
-        actor.backbone.weight.add_(1)
-        self.assertNotEqual(original, _backbone_digest(actor.backbone))
 
     def test_two_stage_oven_routing_and_persistent_resets(self):
         import asyncio

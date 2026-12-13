@@ -113,7 +113,6 @@ class PipelineEmbodiedFSDPActor(EmbodiedFSDPActor):
         self.model.train()
 
         self._sft_wait = 0.0
-        self._sft_misses = 0
         metrics: dict[str, list[float]] = {}
         global_batches: dict[int, deque[GlobalBatchState]] = defaultdict(deque)
         current_global_batch: list[dict[str, torch.Tensor]] = []

@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import hashlib
 import time
 from contextlib import contextmanager
-from itertools import chain
 
 import numpy as np
 import torch
@@ -86,41 +84,16 @@ def _reshape_recompute_logprob_gap(
 
 def _sft_steps_per_optimizer_step(actor: DictConfig, world_size: int) -> int:
     """Return equal-size SFT microbatches per optimizer step on each rank."""
-    total = actor.get("sft_global_batch_size", 0)
+    total = actor.global_batch_size
     micro = actor.get("sft_micro_batch_size", actor.micro_batch_size)
     if type(total) is not int or type(micro) is not int:
         raise ValueError(f"Expected integer SFT batch sizes, got {total=} {micro=}")
-    total = total or actor.global_batch_size
     if micro <= 0 or total <= 0 or total % (micro * world_size):
         raise ValueError(
             f"Expected positive SFT batch {total} divisible by "
             f"sft_micro_batch_size={micro} * world_size={world_size}"
         )
     return total // (micro * world_size)
-
-
-def _backbone_digest(backbone: nn.Module) -> str:
-    """Bind cached SFT features to the actual single-rank weights after resume."""
-    digest = hashlib.sha256()
-    for name, tensor in chain(backbone.named_parameters(), backbone.named_buffers()):
-        name = name.replace("_fsdp_wrapped_module.", "")
-        digest.update(f"{name}:{tensor.dtype}:{tuple(tensor.shape)}".encode())
-        digest.update(
-            tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
-        )
-    return digest.hexdigest()
-
-
-def _rollout_tensors(model: nn.Module, names: list[str]) -> dict[str, torch.Tensor]:
-    """Read original parameter views before the next update on a single rank."""
-    tensors = {
-        name.replace("_fsdp_wrapped_module.", ""): tensor
-        for name, tensor in chain(
-            model.named_parameters(remove_duplicate=False),
-            model.named_buffers(remove_duplicate=False),
-        )
-    }
-    return {name: tensors[name].detach() for name in names}
 
 
 def _materialize_metrics(metrics: dict) -> None:
@@ -254,23 +227,13 @@ class _DistributedActor(FSDPModelManager, Worker):
                 bk_frozen_latched,
                 fp32_sample,
             )
-        if self._deferred_sft_loader and not (
-            self.cfg.actor.get("sft_vlm_feature_cache_dir")
-            and self.cfg.runner.get("resume_dir")
-        ):
+        if self._deferred_sft_loader:
             self._build_sft_data_loader()
             self._deferred_sft_loader = False
 
         if self.enable_offload:
             self.offload_param_and_grad()
             self.offload_optimizer()
-
-    def load_checkpoint(self, load_path: str) -> None:
-        """Restore the actor before validating its frozen feature cache."""
-        super().load_checkpoint(load_path)
-        if self._deferred_sft_loader:
-            self._build_sft_data_loader()
-            self._deferred_sft_loader = False
 
     def _export_gr00t_deploy_checkpoint(
         self, deploy_dir, *, sentinel_filename: str = ".export_complete"
@@ -360,15 +323,6 @@ class _DistributedActor(FSDPModelManager, Worker):
         return model
 
     def get_rollout_state_dict(self) -> dict:
-        """Skip full DCP state materialization for unsharded Oven weight broadcasts."""
-        if (
-            self._world_size == 1
-            and self.cfg.actor.model.get("obs_converter_type") == "r2s2r_oven"
-            and self.cfg.actor.fsdp_config.strategy == "fsdp"
-            and self.cfg.actor.fsdp_config.use_orig_params
-            and self.cfg.weight_syncer.type == "bucket"
-        ):
-            return _rollout_tensors(self.model, self.param_names_need_sync)
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
 
     @Worker.timer("actor/sync_model_to_rollout")
@@ -816,17 +770,9 @@ class EmbodiedPPO:
             unwrapped = (
                 self.model.module if hasattr(self.model, "module") else self.model
             )
-            if "sft_global_batch_size" in self.cfg.actor:
-                self._sft_steps = _sft_steps_per_optimizer_step(
-                    self.cfg.actor, self._world_size
-                )
-            cache_dir = self.cfg.actor.get("sft_vlm_feature_cache_dir")
-            if cache_dir and (
-                self._world_size != 1 or not unwrapped._backbone_is_strictly_frozen()
-            ):
-                raise ValueError(
-                    "Aux-SFT feature caching requires one actor rank and a frozen VLM"
-                )
+            self._sft_steps = _sft_steps_per_optimizer_step(
+                self.cfg.actor, self._world_size
+            )
             self.data_loader, self.sft_sampler = create_gr00t_aux_sft_dataloader(
                 dataset_dir=sft_data_path,
                 model_path=self.cfg.actor.model.model_path,
@@ -848,11 +794,6 @@ class EmbodiedPPO:
                 num_workers=int(self.cfg.actor.get("sft_num_workers", 2)),
                 raw_frame_cache_dir=self.cfg.actor.get("sft_raw_frame_cache_dir", None),
                 max_open_caps=int(self.cfg.actor.get("sft_max_open_caps", 8)),
-                vlm_feature_cache_dir=cache_dir,
-                vlm_cache_passes=self.cfg.actor.get("sft_vlm_cache_passes", 1),
-                frozen_backbone_sha256=_backbone_digest(unwrapped.backbone)
-                if cache_dir
-                else None,
             )
             if not self._distributed and self.sft_windows:
                 self.sft_sampler.seek(self.sft_windows, self.data_loader.batch_size)
@@ -918,8 +859,6 @@ class EmbodiedPPO:
             raise ValueError(
                 f"Expected {self.data_loader.batch_size} D0 windows, got {sft_bs}"
             )
-        if isinstance(sft_batch, Mapping) and "vlm_cache" in sft_batch:
-            self._sft_misses += len(sft_batch["vlm_cache"].missing)
         return sft_batch
 
     def _train_sft_epoch(self, metrics_data: dict, loss: torch.Tensor) -> torch.Tensor:
@@ -957,7 +896,7 @@ class EmbodiedPPO:
 
     @contextmanager
     def _profile_sft_backbone(self):
-        """Time live VLM forwards only, including in partially cached batches."""
+        """Time the frozen VLM within the SFT forward pass."""
         if self._profile_events is None:
             yield
             return
@@ -1059,7 +998,6 @@ class EmbodiedPPO:
         metrics = {}
         self._update_sft_consumed_windows = 0
         self._sft_wait = 0.0
-        self._sft_misses = 0
         if self.cfg.actor.get("profile_update", False):
             self._profile_events = (
                 {"sft_vlm": []} if self._sft_steps is not None else {}
@@ -1155,45 +1093,6 @@ class EmbodiedPPO:
                             f"Non-finite actor grad_norm={grad_norm!r} detected "
                             "under actor.fail_on_nonfinite_grad=True; halting training."
                         )
-                export_opt_dir = self.cfg.actor.get("export_per_opt_step_dir", None)
-                if (
-                    export_opt_dir
-                    and SupportedModel(self.cfg.actor.model.model_type)
-                    == SupportedModel.GR00T_N1D7
-                ):
-                    from pathlib import Path
-
-                    self._pilot_opt_step = getattr(self, "_pilot_opt_step", 0) + 1
-                    self._export_gr00t_deploy_checkpoint(
-                        Path(str(export_opt_dir))
-                        / f"opt_step_{self._pilot_opt_step:02d}"
-                        / "deploy_gr00t"
-                    )
-                    exp_avg_dtypes = sorted(
-                        {
-                            str(st["exp_avg"].dtype)
-                            for st in self.optimizer.state.values()
-                            if "exp_avg" in st
-                        }
-                    )
-                    exp_avg_sq_dtypes = sorted(
-                        {
-                            str(st["exp_avg_sq"].dtype)
-                            for st in self.optimizer.state.values()
-                            if "exp_avg_sq" in st
-                        }
-                    )
-                    peak_alloc = self.torch_platform.max_memory_allocated() / (1024**3)
-                    peak_res = self.torch_platform.max_memory_reserved() / (1024**3)
-                    self.logger.info(
-                        "[FSDP_AUDIT_POST] rank=%d opt_step=%d exp_avg_dtypes=%s exp_avg_sq_dtypes=%s peak_alloc_gib=%.2f peak_reserved_gib=%.2f",
-                        self._rank,
-                        self._pilot_opt_step,
-                        exp_avg_dtypes,
-                        exp_avg_sq_dtypes,
-                        peak_alloc,
-                        peak_res,
-                    )
                 data = {
                     "actor/grad_norm": grad_norm,
                     "actor/lr": lr_list[0],
@@ -1223,8 +1122,6 @@ class EmbodiedPPO:
             self._profile_events = None
         if self._sft_steps is not None:
             metrics["actor/sft_loader_wait_s"] = [self._sft_wait]
-            if self.cfg.actor.get("sft_vlm_feature_cache_dir"):
-                metrics["actor/sft_vlm_misses"] = [self._sft_misses]
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         if self._distributed:
@@ -1590,12 +1487,16 @@ class EmbodiedPPO:
 
 
 class EmbodiedFSDPActor(EmbodiedPPO, _DistributedActor):
+    """Run embodied PPO with FSDP workers and distributed metrics."""
+
     _distributed = True
 
     @Worker.timer("actor/compute_adv")
     def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
+        """Compute advantages and returns for the current rollout."""
         return super().compute_advantages_and_returns()
 
     @Worker.timer("run_training")
     def run_training(self) -> dict:
+        """Run one actor update and aggregate metrics across ranks."""
         return super().run_training()
