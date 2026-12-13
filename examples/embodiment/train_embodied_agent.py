@@ -35,6 +35,11 @@ _REWARD_SERVER_COMPONENT_NAME = "reward_server"
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
+    if cfg.runner.get("colocated_single_gpu", False):
+        from rlinf.runners.colocated_embodied_runner import run_colocated
+
+        run_colocated(cfg)
+        return
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 

@@ -477,6 +477,11 @@ def compute_rollout_metrics(data_buffer: dict) -> dict:
     def reduce_metrics(values: torch.Tensor) -> tuple[float, float, float]:
         from rlinf.scheduler.worker.worker import Worker
 
+        if not torch.distributed.is_initialized():
+            if not values.numel():
+                return (float("nan"),) * 3
+            return values.float().mean().item(), values.min().item(), values.max().item()
+
         device = Worker.torch_platform.current_device()
 
         if values.numel() == 0:

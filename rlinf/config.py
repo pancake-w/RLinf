@@ -1543,7 +1543,7 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.eval.total_num_envs % env_world_size == 0, (
             "Total number of parallel environments for evaluation must be divisible by the number of environment processes"
         )
-        assert cfg.env.eval.total_num_envs % env_world_size % stage_num == 0, (
+        assert cfg.env.eval.total_num_envs % (env_world_size * stage_num) == 0, (
             "Total number of parallel environments for evaluation must be divisible by the number of environment processes and the number of pipeline stages"
         )
         assert cfg.env.eval.total_num_envs // env_world_size // stage_num > 0, (
@@ -1593,7 +1593,7 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs % env_world_size == 0, (
             "Total number of parallel environments for training must be divisible by the number of environment processes"
         )
-        assert cfg.env.train.total_num_envs % env_world_size % stage_num == 0, (
+        assert cfg.env.train.total_num_envs % (env_world_size * stage_num) == 0, (
             "Total number of parallel environments for training must be divisible by the number of environment processes and the number of pipeline stages"
         )
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (

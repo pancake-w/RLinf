@@ -32,7 +32,6 @@ from rlinf.utils.checkpoint import (
     find_matching_abort_marker,
     inspect_checkpoint_dir,
     is_formal_checkpoint_step,
-    is_matching_abort_marker,
     is_valid_checkpoint_approval,
     parse_global_step_from_checkpoint_path,
     parse_recovery_marker,
@@ -125,6 +124,10 @@ class EmbodiedRunner:
         else:
             self.reward_channel = None
 
+        self._init_run_state()
+
+    def _init_run_state(self) -> None:
+        cfg = self.cfg
         # this timer checks if we should stop training
         self.run_timer = Timer(None)  # Timer that checks if we should stop training
 
@@ -196,7 +199,9 @@ class EmbodiedRunner:
         rollout_handle.wait()
         env_handle.wait()
         self.actor.init_worker().wait()
+        self._resume_actor()
 
+    def _resume_actor(self) -> None:
         resume_dir = self.cfg.runner.get("resume_dir", None)
         if resume_dir is None:
             return
@@ -220,6 +225,9 @@ class EmbodiedRunner:
             self._record_resumed_formal_lineage(insp)
             if insp.kind == "recovery" and insp.recovery_meta:
                 self._restore_guard_state_from_recovery_meta(insp.recovery_meta)
+        self._load_actor_checkpoint(actor_checkpoint_path)
+
+    def _load_actor_checkpoint(self, actor_checkpoint_path: str) -> None:
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
     def update_rollout_weights(self):
@@ -426,7 +434,6 @@ class EmbodiedRunner:
                 break
 
     def _record_resumed_formal_lineage(self, insp) -> None:
-        from pathlib import Path
 
         lineage = getattr(self, "_active_formal_lineage", None)
         if lineage is None:
@@ -1522,10 +1529,13 @@ class EmbodiedRunner:
             shard_digests[name] = _sha256(sp)
         return idx_sha, shard_digests
 
+    def _save_actor_checkpoint(self, path: str, step: int, **kwargs) -> None:
+        self.actor.save_checkpoint(path, step, **kwargs).wait()
+
     def _save_checkpoint(self):
         import json
-        from pathlib import Path
         import shutil
+        from pathlib import Path
 
         step_now = int(self.global_step)
         save_interval = int(self.cfg.runner.get("save_interval", -1) or -1)
@@ -1578,13 +1588,13 @@ class EmbodiedRunner:
             # Runner owns public .export_complete publication: actor writes private
             # .export_staged so hashing and final parent validation complete BEFORE
             # .export_complete ever becomes visible to inspection or async watchers.
-            self.actor.save_checkpoint(
+            self._save_actor_checkpoint(
                 str(actor_save_path),
                 self.global_step,
                 publish_export_sentinel=False,
-            ).wait()
+            )
         else:
-            self.actor.save_checkpoint(str(actor_save_path), self.global_step).wait()
+            self._save_actor_checkpoint(str(actor_save_path), self.global_step)
 
         # Check private staged sentinel first (normal runner-owned publication path), or
         # fallback to legacy direct sentinel if a custom actor ignored publish_export_sentinel.
@@ -1749,7 +1759,6 @@ class EmbodiedRunner:
 
     def _save_recovery_checkpoint(self) -> bool:
         import json
-        from pathlib import Path
         import shutil
 
         step_now = int(self.global_step)
@@ -1789,12 +1798,12 @@ class EmbodiedRunner:
             actor_dir,
         )
         t0 = time.monotonic()
-        self.actor.save_checkpoint(
+        self._save_actor_checkpoint(
             str(actor_dir),
             step_now,
             export_deploy=False,
             save_full_model_weights=False,
-        ).wait()
+        )
 
         # Re-check matching late ABORT BEFORE committing .recovery_complete OR pruning
         # the prior recovery checkpoint (an ABORT can arrive while DCP save is running).
@@ -1862,8 +1871,8 @@ class EmbodiedRunner:
         return True
 
     def _prune_older_recovery_checkpoints(self, ckpts_dir, *, current_step: int) -> None:
-        from pathlib import Path
         import shutil
+        from pathlib import Path
 
         root = Path(ckpts_dir)
         if not root.is_dir():

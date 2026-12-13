@@ -370,7 +370,11 @@ def masked_mean(values: torch.Tensor, mask: torch.Tensor, axis=None):
     """Compute mean of tensor with a masked values."""
     if mask is None:
         return _reduce_mean(values, axis)
-    elif (~mask).all():
+    if axis is None and mask.dtype == torch.bool and values.is_floating_point():
+        # Empty boolean masks have a zero numerator. Keep this scalar reduction
+        # on device instead of synchronizing the host for each PPO statistic.
+        return (values * mask).sum() / mask.sum().clamp_min(1)
+    if (~mask).all():
         return _reduce_sum(values * mask, axis)
     else:
         return _reduce_sum(values * mask, axis) / _reduce_sum(mask, axis)

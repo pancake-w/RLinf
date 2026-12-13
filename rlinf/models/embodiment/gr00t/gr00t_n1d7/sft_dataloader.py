@@ -22,10 +22,14 @@ frozen CT-20k ``statistics.json``), and collates batches directly for
 from __future__ import annotations
 
 import copy
-from collections import OrderedDict
 import hashlib
 import json
 import os
+import random
+import tempfile
+from collections import OrderedDict
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +273,330 @@ class LeRobotGr00tAuxSftDataset(Dataset):
         return self.processor([{"type": "episode_step", "content": step_data}])
 
 
+_ACTION_FIELDS = ("state", "action", "action_mask", "embodiment_id")
+_VLM_FIELDS = ("backbone_features", "backbone_attention_mask", "image_mask")
+
+
+def _feature_manifest(
+    ds: LeRobotGr00tAuxSftDataset,
+    model_path: Path,
+    backbone_path: Path,
+    frozen_backbone_sha256: str | None,
+    passes: int,
+    seed: int,
+) -> dict:
+    """Fingerprint actual frozen weights and every file used to prepare a window."""
+    import inspect
+
+    import albumentations
+    import transformers
+    from gr00t.model.gr00t_n1d7 import image_augmentations
+    from gr00t.model.modules import qwen3_backbone
+
+    if not frozen_backbone_sha256 or len(bytes.fromhex(frozen_backbone_sha256)) != 32:
+        raise ValueError("Aux-SFT cache requires a SHA256 hash of the loaded backbone")
+    files = [ds.root / "meta" / "episodes.jsonl"]
+    for ep in ds.episodes:
+        idx = ep["episode_index"]
+        files.append(
+            ds.root / "data" / f"chunk-{idx // 1000:03d}" / f"episode_{idx:06d}.parquet"
+        )
+        if not ds.raw_frame_cache_dir:
+            files.extend([ep["third_video"], ep["wrist_video"]])
+    if ds.raw_frame_cache_dir:
+        # Already verified both the source MP4 and NPY hashes against this manifest.
+        files.append(ds.raw_frame_cache_dir / "cache_manifest.json")
+    for root in (model_path, model_path / "processor", backbone_path):
+        files.extend(
+            p
+            for p in root.glob("*")
+            if p.suffix in {".json", ".txt", ".jinja", ".model"}
+        )
+    processor = ds.processor
+    return {
+        "schema": 2,
+        "model_path": str(model_path),
+        "backbone_model_path": str(backbone_path),
+        "dataset_dir": str(ds.root),
+        "frozen_backbone_sha256": frozen_backbone_sha256,
+        "files": {str(p): _sha256_file(p) for p in files},
+        "sources": {
+            obj.__name__: _sha256_file(Path(inspect.getfile(obj)))
+            for obj in (
+                type(processor),
+                type(processor.state_action_processor),
+                image_augmentations,
+                qwen3_backbone,
+            )
+        },
+        "torch": str(torch.__version__),
+        "transformers": transformers.__version__,
+        "cv2": cv2.__version__,
+        "albumentations": albumentations.__version__,
+        "prompt": ds.task_prompt,
+        "embodiment": ds.embodiment_tag.value,
+        "horizon": ds.action_horizon,
+        "windows": len(ds),
+        "passes": passes,
+        "seed": seed,
+    }
+
+
+def _publish_file(path: Path, payload: bytes) -> None:
+    """Publish an immutable, complete file. Concurrent builders keep the first copy."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(payload)
+            f.close()
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _row_digest(key: str, tensors: dict[str, torch.Tensor]) -> str:
+    digest = hashlib.sha256(key.encode())
+    for name in (*_ACTION_FIELDS, *_VLM_FIELDS):
+        tensor = tensors[name]
+        digest.update(f"{name}:{tensor.dtype}:{tensor.shape}".encode())
+        digest.update(tensor.reshape(-1).view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
+@dataclass
+class _FeatureBank:
+    directory: Path
+    fingerprint: str
+
+    @classmethod
+    def open(cls, directory: Path, manifest: dict) -> _FeatureBank:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "manifest.json"
+        payload = json.dumps(manifest, indent=2, sort_keys=True).encode()
+        if not path.exists():
+            if any(directory.glob("*.safetensors")):
+                raise RuntimeError(f"Missing Aux-SFT feature manifest in {directory}")
+            _publish_file(path, payload)
+        if path.read_bytes() != payload:
+            raise RuntimeError(
+                f"Aux-SFT feature manifest mismatch in {directory}. Use a fresh directory."
+            )
+        return cls(directory, hashlib.sha256(payload).hexdigest())
+
+    def load(self, slot: int) -> dict | None:
+        from safetensors import safe_open
+
+        path = self.directory / f"{slot}.safetensors"
+        if not path.exists():
+            return None
+        # safetensors maps rows privately. Stacking in the worker releases the mapping.
+        with safe_open(path, framework="pt", device="cpu") as reader:
+            row = {
+                name: reader.get_tensor(name)
+                for name in (*_ACTION_FIELDS, *_VLM_FIELDS)
+            }
+            if (reader.metadata() or {}).get("sha256") != _row_digest(
+                f"{self.fingerprint}:{slot}", row
+            ):
+                raise RuntimeError(f"Aux-SFT feature SHA256 mismatch for {path}")
+            return row
+
+    def store(self, slots: list[int], tensors: dict[str, torch.Tensor]) -> None:
+        from safetensors.torch import save
+
+        # Transfer once per field, never once per example. Save only one row's storage.
+        cpu = {
+            k: tensors[k].detach().cpu().contiguous()
+            for k in (*_ACTION_FIELDS, *_VLM_FIELDS)
+        }
+        for i, slot in enumerate(slots):
+            row = {name: value[i] for name, value in cpu.items()}
+            checksum = _row_digest(f"{self.fingerprint}:{slot}", row)
+            _publish_file(
+                self.directory / f"{slot}.safetensors",
+                save(row, metadata={"sha256": checksum}),
+            )
+
+
+class _WindowSampler(DistributedSampler):
+    """Resume the consumed window order independently of worker prefetch."""
+
+    _skip = 0
+
+    def seek(self, windows: int, batch_size: int) -> None:
+        usable = self.num_samples // batch_size * batch_size
+        if not usable or windows % batch_size:
+            raise ValueError(
+                f"Cannot resume {windows} windows with {batch_size=}, {usable=}"
+            )
+        epoch, offset = divmod(windows, usable)
+        self.set_epoch(epoch)
+        self._skip = offset
+
+    def set_epoch(self, epoch: int) -> None:
+        super().set_epoch(epoch)
+        self._skip = 0
+
+    def __iter__(self):
+        return islice(super().__iter__(), self._skip, None)
+
+    def __len__(self):
+        return self.num_samples - self._skip
+
+
+class _FeatureSampler(_WindowSampler):
+    """Send the augmentation pass with each index, including to persistent workers."""
+
+    def __iter__(self):
+        offset = (self.epoch % self.dataset.passes) * len(self.dataset)
+        return (offset + idx for idx in super().__iter__())
+
+
+class _FeatureDataset(Dataset):
+    def __init__(
+        self, dataset: LeRobotGr00tAuxSftDataset, bank: _FeatureBank, passes: int
+    ):
+        self.dataset = dataset
+        self.bank = bank
+        self.passes = passes
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, slot: int):
+        row = self.bank.load(slot)
+        if row is None:
+            # Resume and worker order must not couple one pass's augmentation to another.
+            key = f"{self.bank.fingerprint}:{slot}".encode()
+            seed = int.from_bytes(hashlib.sha256(key).digest()[:4], "little")
+            py_rng, np_rng, torch_rng = (
+                random.getstate(),
+                np.random.get_state(),
+                torch.get_rng_state(),
+            )
+            try:
+                random.seed(seed)
+                np.random.seed(seed)
+                torch.default_generator.manual_seed(seed)
+                row = self.dataset[slot % len(self)]
+            finally:
+                random.setstate(py_rng)
+                np.random.set_state(np_rng)
+                torch.set_rng_state(torch_rng)
+        return slot, row
+
+
+@dataclass
+class _FeatureBatch:
+    bank: _FeatureBank
+    slots: list[int]
+    missing: list[int]
+    live: dict[str, torch.Tensor]
+    hits: dict[str, torch.Tensor]
+
+    def pin_memory(self):
+        for group in (self.live, self.hits):
+            for key, value in group.items():
+                if key not in _ACTION_FIELDS:
+                    group[key] = value.pin_memory()
+        return self
+
+    def resolve(self, model: Any, batch: dict) -> dict[str, torch.Tensor]:
+        """Run the frozen VLM on misses only, preserving the original shuffled order."""
+        device = batch["state"].device
+        outputs = {k: v.to(device, non_blocking=True) for k, v in self.hits.items()}
+        if not self.missing:
+            return outputs
+        live = {
+            k: v.to(
+                device,
+                dtype=model.compute_dtype if v.dtype == torch.float32 else v.dtype,
+                non_blocking=True,
+            )
+            for k, v in self.live.items()
+            if k not in _ACTION_FIELDS
+        }
+        backbone_inputs, _ = model.prepare_input(live)
+        features = model.backbone(backbone_inputs)
+        if (
+            features["backbone_features"].shape[1:] != (202, 2048)
+            or features["backbone_features"].dtype != torch.bfloat16
+        ):
+            value = features["backbone_features"]
+            raise ValueError(
+                "Expected Oven BF16 backbone_features [B, 202, 2048] for Aux-SFT caching, "
+                f"got {value.dtype} {tuple(value.shape)}"
+            )
+        self.bank.store(
+            [self.slots[i] for i in self.missing], {**self.live, **features}
+        )
+        if not outputs:
+            return dict(features)
+        order = self.missing + [
+            i for i in range(len(self.slots)) if i not in self.missing
+        ]
+        restore = torch.tensor(np.argsort(order), device=device)
+        return {k: torch.cat((features[k], outputs[k]))[restore] for k in _VLM_FIELDS}
+
+
+@dataclass
+class _FeatureCollator:
+    bank: _FeatureBank
+    collate: Any
+    state_dropout_prob: float = 0.0
+
+    def __call__(self, samples):
+        slots, rows = zip(*samples)
+        missing = [i for i, row in enumerate(rows) if "backbone_features" not in row]
+        live = self.collate([rows[i] for i in missing])["inputs"] if missing else {}
+        if missing and (
+            live["attention_mask"].shape[-1] != 202
+            or not live["attention_mask"].bool().all()
+        ):
+            raise ValueError(
+                "Aux-SFT feature caching requires exactly 202 active Oven tokens, "
+                f"got {live['attention_mask'].sum(-1).tolist()}"
+            )
+        cached = [row for row in rows if "backbone_features" in row]
+        hits = (
+            {k: torch.stack([row[k] for row in cached]) for k in _VLM_FIELDS}
+            if cached
+            else {}
+        )
+        if cached:
+            actions = {}
+            for k in _ACTION_FIELDS:
+                fresh = iter(live.get(k, ()))
+                actions[k] = torch.stack(
+                    [
+                        row[k] if "backbone_features" in row else next(fresh)
+                        for row in rows
+                    ]
+                )
+        else:
+            actions = {k: live[k] for k in _ACTION_FIELDS}
+        # The cached state stays unmasked. Sample processor dropout on every
+        # visit, independently of the finite bank of image augmentations.
+        if self.state_dropout_prob > 0:
+            drop = torch.tensor(
+                [random.random() < self.state_dropout_prob for _ in slots]
+            )
+            state = actions["state"]
+            actions["state"] = state.clone()
+            actions["state"][drop] = 0
+        return {
+            "inputs": actions,
+            "vlm_cache": _FeatureBatch(self.bank, list(slots), missing, live, hits),
+        }
+
+
+def _init_sft_worker(_worker_id: int) -> None:
+    # OpenCV's nested thread pool can oversubscribe every augmentation worker.
+    cv2.setNumThreads(1)
+
+
 def create_gr00t_aux_sft_dataloader(
     *,
     dataset_dir: str | Path,
@@ -285,25 +613,57 @@ def create_gr00t_aux_sft_dataloader(
     num_workers: int = 2,
     raw_frame_cache_dir: str | Path | None = None,
     max_open_caps: int = 8,
+    vlm_feature_cache_dir: str | Path | None = None,
+    vlm_cache_passes: int = 1,
+    frozen_backbone_sha256: str | None = None,
 ) -> tuple[DataLoader, DistributedSampler]:
-    """Create a rank-sharded Aux-SFT DataLoader with an isolated training-mode processor."""
+    """Create a rank-sharded Aux-SFT loader with an isolated training processor.
+
+    With a feature cache, a single Oven rank lazily populates one augmentation
+    per window for each of K passes. The actor must fingerprint its loaded
+    frozen backbone. Call sampler.set_epoch() to rotate passes.
+    """
+    if type(vlm_cache_passes) is not int or vlm_cache_passes < 1:
+        raise ValueError(f"Expected positive integer K, got {vlm_cache_passes!r}")
+    if vlm_cache_passes != 1 and not vlm_feature_cache_dir:
+        raise ValueError(
+            "Multiple Aux-SFT passes require a VLM feature cache directory"
+        )
     sft_processor = None
+    pdir = None
     if model_path is not None:
+        from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+        from transformers import Qwen3VLProcessor
+
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.gr00t_action_model import (
             GR00T_N1_7_ForRLActionPrediction,
             _find_processor_dir,
+            _OvenPromptCache,
             redirect_qwen3_backbone_to_local,
         )
-        from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
 
         pdir = _find_processor_dir(Path(model_path))
         if pdir is not None:
-            cfg = Gr00tN1d7Config.from_pretrained(str(model_path), local_files_only=True)
-            with redirect_qwen3_backbone_to_local(str(cfg.model_name), str(backbone_model_path) if backbone_model_path else None):
-                sft_processor, _ = GR00T_N1_7_ForRLActionPrediction._load_processor_from_dir(
-                    pdir,
-                    backbone_model_path=str(backbone_model_path) if backbone_model_path else None,
+            cfg = Gr00tN1d7Config.from_pretrained(
+                str(model_path), local_files_only=True
+            )
+            with redirect_qwen3_backbone_to_local(
+                str(cfg.model_name),
+                str(backbone_model_path) if backbone_model_path else None,
+            ):
+                sft_processor, _ = (
+                    GR00T_N1_7_ForRLActionPrediction._load_processor_from_dir(
+                        pdir,
+                        backbone_model_path=str(backbone_model_path)
+                        if backbone_model_path
+                        else None,
+                    )
                 )
+            # These two Qwen processors are owned exclusively by the isolated SFT loader.
+            if task_prompt == DEFAULT_OVEN_PROMPT:
+                for owner in (sft_processor, sft_processor.collator):
+                    if isinstance(owner.processor, Qwen3VLProcessor):
+                        owner.processor = _OvenPromptCache(owner.processor)
     if sft_processor is None:
         sft_processor = copy.deepcopy(processor)
     sft_processor.train()
@@ -317,7 +677,33 @@ def create_gr00t_aux_sft_dataloader(
         raw_frame_cache_dir=raw_frame_cache_dir,
         max_open_caps=max_open_caps,
     )
-    sampler = DistributedSampler(
+    sampler_type = _WindowSampler
+    collate = sft_processor.collator
+    if vlm_feature_cache_dir:
+        if world_size != 1:
+            raise ValueError(
+                f"Aux-SFT feature cache requires one rank, got {world_size=}"
+            )
+        if not model_path or not backbone_model_path or pdir is None:
+            raise ValueError(
+                "Aux-SFT feature cache requires local model, processor and backbone paths"
+            )
+        manifest = _feature_manifest(
+            ds,
+            Path(model_path).expanduser().resolve(),
+            Path(backbone_model_path).expanduser().resolve(),
+            frozen_backbone_sha256,
+            vlm_cache_passes,
+            seed,
+        )
+        bank = _FeatureBank.open(
+            Path(vlm_feature_cache_dir).expanduser().resolve(), manifest
+        )
+        ds = _FeatureDataset(ds, bank, vlm_cache_passes)
+        collate = _FeatureCollator(bank, collate, sft_processor.state_dropout_prob)
+        sft_processor.state_dropout_prob = 0.0
+        sampler_type = _FeatureSampler
+    sampler = sampler_type(
         ds,
         num_replicas=max(1, int(world_size)),
         rank=max(0, int(rank)),
@@ -331,7 +717,8 @@ def create_gr00t_aux_sft_dataloader(
         batch_size=int(batch_size),
         sampler=sampler,
         num_workers=n_workers,
-        collate_fn=sft_processor.collator,
+        collate_fn=collate,
+        worker_init_fn=_init_sft_worker,
         drop_last=True,
         pin_memory=True,
         persistent_workers=(n_workers > 0),

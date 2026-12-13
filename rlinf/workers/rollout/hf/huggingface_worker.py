@@ -760,8 +760,19 @@ class MultiStepRolloutWorker(Worker):
                 raise ValueError(
                     "Terminal inference requires a post-action observation."
                 )
-            if self.model_cfg.model_type == SupportedModel.PSI0.value:
-                values = self.hf_model.predict_value_batch(next_obs)
+            oven_value_only = (
+                self.model_cfg.model_type == SupportedModel.GR00T_N1D7.value
+                and self.model_cfg.get("obs_converter_type") == "r2s2r_oven"
+                and not self.enable_dagger
+                and not self.enable_rlt
+                and self.expert_model is None
+            )
+            if (
+                self.model_cfg.model_type == SupportedModel.PSI0.value
+                or oven_value_only
+            ):
+                with torch.no_grad():
+                    values = self.hf_model.predict_value_batch(next_obs)
             else:
                 _, result = self._predict_rollout_actions(next_obs)
                 values = result.get("prev_values")
@@ -1161,6 +1172,7 @@ class MultiStepRolloutWorker(Worker):
         if self._rank != 0:
             return
         from pathlib import Path
+
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.gr00t_action_model import (
             _canonicalize_gr00t_text_forward_inputs,
         )
