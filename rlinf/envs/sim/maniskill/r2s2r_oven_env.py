@@ -36,9 +36,11 @@ import os
 import select
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -105,6 +107,18 @@ def _to_plain_cfg(cfg: Any) -> dict[str, Any]:
 
 _RGB_KEYS = ("main_images", "wrist_images")
 _RGB_SHAPE = (480, 640, 3)
+
+# Stages in one EnvWorker keep the file alive until the last pool closes.
+_RENDER_LOCKS = weakref.WeakValueDictionary()
+
+
+def _shared_render_lock(device):
+    key = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), str(device))
+    lock = _RENDER_LOCKS.get(key)
+    if lock is None:
+        lock = tempfile.NamedTemporaryFile(dir="/tmp", prefix=f"rlinf-oven-{key[0]}-")
+        _RENDER_LOCKS[key] = lock
+    return lock
 
 
 def _rgb_slots(buffer: Any) -> np.ndarray:
@@ -180,6 +194,7 @@ def _oven_subproc_worker(
     record_metrics: bool,
     lane_idx_offset: int,
     rgb_buffer: Any = None,
+    render_lock_path: str | None = None,
 ) -> None:
     env = None
     try:
@@ -197,6 +212,7 @@ def _oven_subproc_worker(
             record_metrics=record_metrics,
             _lane_idx_offset=lane_idx_offset,
         )
+        env._render_lock_path = render_lock_path
         conn.send(("ready", None))
         while True:
             cmd, payload = conn.recv()
@@ -341,6 +357,8 @@ def _concat_info_np(
 class R2S2ROvenEnv(gym.Env):
     """Vectorized calibrated ManiSkill Oven wrapper for RLinf Stage II PPO."""
 
+    _render_lock_path: str | None = None
+
     def __init__(
         self,
         cfg,
@@ -390,6 +408,10 @@ class R2S2ROvenEnv(gym.Env):
 
         if self.subproc_workers > 1:
             cfg_plain = _to_plain_cfg(cfg)
+            render_lock_path = None
+            if cfg.get("serialize_subproc_render", False):
+                self._render_lock_file = _shared_render_lock(cfg.get("device"))
+                render_lock_path = self._render_lock_file.name
             ctx = mp.get_context("spawn")
             base_n = self._num_envs // self.subproc_workers
             rem = self._num_envs % self.subproc_workers
@@ -419,6 +441,7 @@ class R2S2ROvenEnv(gym.Env):
                             bool(record_metrics),
                             int(self._lane_idx_offset + start),
                             rgb_buffer,
+                            render_lock_path,
                         ),
                         daemon=True,
                     )
@@ -548,6 +571,7 @@ class R2S2ROvenEnv(gym.Env):
         self._worker_procs.clear()
         self._worker_slices.clear()
         self._worker_rgb = []
+        self._render_lock_file = None
 
     def _force_kill_workers(
         self, *, close_conns: bool = True, grace_s: float = 2.0
@@ -799,6 +823,21 @@ class R2S2ROvenEnv(gym.Env):
         self._lane_crossed_boundary[lane_idx] = False
         self._lane_cross_boundary_success[lane_idx] = False
 
+    @contextmanager
+    def _render_guard(self):
+        if self._render_lock_path is None:
+            yield
+            return
+        import fcntl
+
+        # flock requires a separate open file description in each child.
+        with open(self._render_lock_path, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
     def _observe_lane(self, lane_idx: int, *, render_images: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         from r2s2r.record.observation import eef_states
 
@@ -810,7 +849,8 @@ class R2S2ROvenEnv(gym.Env):
             blank = np.zeros((480, 640, 3), dtype=np.uint8)
             return blank, blank, state7
 
-        imgs = env_i.render_images()
+        with self._render_guard():
+            imgs = env_i.render_images()
         aug = self.active_visual_augs[lane_idx]
         if aug.get("mode", "nominal") != "nominal":
             from r2s2r.learn.f4r.failure_dr import apply_photometric_dr
@@ -844,19 +884,7 @@ class R2S2ROvenEnv(gym.Env):
                 return False
         return True
 
-    def _observe_lanes(
-        self, lane_indices: list[int], *, render_images: bool = True
-    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        if not lane_indices:
-            return []
-        if not render_images or not self._can_batch_capture_lanes(lane_indices):
-            return [
-                self._observe_lane(lane_i, render_images=render_images)
-                for lane_i in lane_indices
-            ]
-
-        from r2s2r.record.observation import eef_states
-
+    def _render_lanes(self, lane_indices: list[int]):
         # Phase 1: submit every lane's RT camera captures asynchronously before
         # any blocking GPU readback so SAPIEN overlaps ray tracing across lanes.
         for lane_i in lane_indices:
@@ -880,6 +908,23 @@ class R2S2ROvenEnv(gym.Env):
                 torch.stack([frame for pair in views for frame in pair]).cpu().numpy()
             )
             views = list(zip(packed[::2], packed[1::2]))
+        return views
+
+    def _observe_lanes(
+        self, lane_indices: list[int], *, render_images: bool = True
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        if not lane_indices:
+            return []
+        if not render_images or not self._can_batch_capture_lanes(lane_indices):
+            return [
+                self._observe_lane(lane_i, render_images=render_images)
+                for lane_i in lane_indices
+            ]
+
+        from r2s2r.record.observation import eef_states
+
+        with self._render_guard():
+            views = self._render_lanes(lane_indices)
         results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         apply_photo = None
         for lane_i, (third_view, wrist_view) in zip(lane_indices, views):

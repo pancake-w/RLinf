@@ -259,11 +259,6 @@ class ColocatedEmbodiedRunner(EmbodiedRunner):
             self._finish_run()
 
 
-def _feature_only(module, args, kwargs):
-    # GR00T consumes only decoder activations. Avoid a B x 202 x vocab projection.
-    return args, {**kwargs, "use_cache": False, "logits_to_keep": 1}
-
-
 def run_colocated(cfg: DictConfig) -> None:
     """Enter the single-GPU path before distributed placement or Ray initialization."""
     from rlinf.envs.sim.maniskill.r2s2r_oven_env import R2S2ROvenEnv
@@ -279,7 +274,6 @@ def run_colocated(cfg: DictConfig) -> None:
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
-    model.backbone.model.register_forward_pre_hook(_feature_only, with_kwargs=True)
     actor = ColocatedActor(cfg, model)
     core = model.backbone.model.model
     actor.logger.info(

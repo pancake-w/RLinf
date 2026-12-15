@@ -12,12 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from pathlib import Path
 
 import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.utils.logging import get_logger
+
+
+def _feature_only(module, args, kwargs):
+    # GR00T consumes only decoder activations. Avoid a B x 202 x vocab projection.
+    return args, {**kwargs, "use_cache": False, "logits_to_keep": 1}
+
+
+def _register_feature_only(vlm: torch.nn.Module) -> None:
+    from transformers import Qwen3VLForConditionalGeneration
+
+    if getattr(vlm, "_rlinf_feature_only_hooked", False):
+        return
+    # Qwen3-VL accepts use_cache through **kwargs in Transformers 4.57.
+    if isinstance(vlm, Qwen3VLForConditionalGeneration) or {
+        "logits_to_keep",
+        "use_cache",
+    } <= inspect.signature(vlm.forward).parameters.keys():
+        vlm.register_forward_pre_hook(_feature_only, with_kwargs=True)
+        vlm._rlinf_feature_only_hooked = True
 
 
 def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
@@ -98,6 +118,8 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
         rl_head_config=cfg.rl_head_config,
     )
 
+    if cfg.obs_converter_type == "r2s2r_oven":
+        _register_feature_only(model.backbone.model)
     model.to(torch_dtype)
     if cfg.rl_head_config.add_value_head and hasattr(model.action_head, "value_head"):
         model.action_head.value_head._init_weights()

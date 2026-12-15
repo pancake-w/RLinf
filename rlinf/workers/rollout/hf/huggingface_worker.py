@@ -745,6 +745,32 @@ class MultiStepRolloutWorker(Worker):
         ).async_wait()
         return policy_input, None
 
+    def _can_skip_oven_terminal_values(self, part: EnvPart) -> bool:
+        # A decoupled bootstrap can carry the previous epoch's final chunk.
+        truncations = part.transition.truncations
+        if (
+            self.collect_raw_transition_obs
+            or self.algorithm_cfg.get("bootstrap_type", "standard") != "standard"
+            or part.sources[0].key.chunk_id == self.n_train_chunk_steps - 1
+            or truncations is None
+            or truncations.any()
+        ):
+            return False
+        # skip_terminal_values consumes noise for complete value-only microbatches.
+        head = self.hf_model.action_head
+        cfg = head.rl_config
+        micro = cfg.get("rollout_micro_batch_size") or 0
+        return (
+            not self.hf_model.training
+            and not head.training
+            and cfg.get("stochastic_denoise_step") == "last"
+            and not cfg.get("joint_logprob")
+            and cfg.get("add_value_head")
+            and cfg.get("action_noise_scale", 0.0) == 0.0
+            and micro > 0
+            and truncations.shape[0] % micro == 0
+        )
+
     def _publish_env_part(
         self,
         env_part: EnvPart,
@@ -767,7 +793,13 @@ class MultiStepRolloutWorker(Worker):
                 and not self.enable_rlt
                 and self.expert_model is None
             )
-            if (
+            if oven_value_only and self._can_skip_oven_terminal_values(env_part):
+                batch_size = env_part.transition.truncations.shape[0]
+                self.hf_model.skip_terminal_values(batch_size)
+                # A sibling shard may contain a truncation. EnvPart.merge needs
+                # values on every shard if any one of them supplies values.
+                values = torch.zeros((batch_size, 1), dtype=self.hf_model.compute_dtype)
+            elif (
                 self.model_cfg.model_type == SupportedModel.PSI0.value
                 or oven_value_only
             ):
