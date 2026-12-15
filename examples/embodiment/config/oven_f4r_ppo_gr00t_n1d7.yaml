@@ -96,6 +96,7 @@ env:
     total_num_envs: 256
     samples_per_pixel: 4
     subproc_shared_rgb: True
+    serialize_subproc_render: False
     max_episode_steps: 1200
     max_steps_per_rollout_epoch: 288
     auto_reset: True

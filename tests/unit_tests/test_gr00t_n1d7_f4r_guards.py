@@ -2644,7 +2644,44 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             for field in expected:
                 self.assertTrue(torch.equal(actual[field], expected[field]), field)
 
-    def test_oven_feature_replay_and_terminal_values(self):
+    def test_oven_qwen_feature_only_hook(self):
+        from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7 import _register_feature_only
+
+        cfg = Qwen3VLConfig(
+            text_config={
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "rope_scaling": {"rope_type": "default", "mrope_section": [2, 1, 1]},
+            },
+            vision_config={
+                "depth": 1,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_heads": 2,
+                "out_hidden_size": 16,
+                "deepstack_visual_indexes": [],
+            },
+        )
+        vlm = Qwen3VLForConditionalGeneration(cfg).eval()
+        ids = torch.arange(5)[None]
+        before = vlm(ids, output_hidden_states=True)
+        _register_feature_only(vlm)
+        hooks = len(vlm._forward_pre_hooks)
+        _register_feature_only(vlm)
+        self.assertEqual(len(vlm._forward_pre_hooks), hooks)
+        after = vlm(ids, output_hidden_states=True, logits_to_keep=0, use_cache=True)
+        self.assertEqual(after.logits.shape, (1, 1, 32))
+        self.assertIsNone(after.past_key_values)
+        self.assertTrue(torch.equal(before.hidden_states[-1], after.hidden_states[-1]))
+
+    def _tiny_oven_policy(self):
         from rlinf.models.embodiment.gr00t.gr00t_n1d7 import gr00t_action_model as gam
 
         class TinyBackbone(torch.nn.Module):
@@ -2723,6 +2760,10 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         )
         model.train(False)
         obs = {"states": torch.randn(4, 1, 7), "image": torch.randn(4, 202, 16).numpy()}
+        return model, obs
+
+    def test_oven_feature_replay_and_terminal_values(self):
+        model, obs = self._tiny_oven_policy()
         before = torch.get_rng_state()
         _, rollout = model.predict_action_batch(obs)
         after = torch.get_rng_state()
@@ -2788,6 +2829,112 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
         self.assertEqual(
             model._prepare_action_inputs_only(batch).state.dtype, torch.bfloat16
         )
+
+    def test_oven_ray_terminal_skip_preserves_rng_and_gae(self):
+        from rlinf.algorithms.registry import calculate_adv_and_returns
+        from rlinf.data.schema.embodied_trajectory import (
+            ChunkJoiner,
+            RolloutGeometry,
+            RolloutOutput,
+        )
+        from rlinf.data.schema.embodied_types import (
+            EnvPart,
+            EnvTransition,
+            PolicyOutput,
+            PolicyPart,
+            TrajectoryKey,
+            TrajectorySource,
+        )
+        from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+        model, obs = self._tiny_oven_policy()
+        worker = object.__new__(MultiStepRolloutWorker)
+        worker.hf_model = model
+        worker.model_cfg = OmegaConf.create(
+            {"model_type": "gr00t_n1d7", "obs_converter_type": "r2s2r_oven"}
+        )
+        worker.enable_rlt = worker.enable_dagger = False
+        worker.expert_model = None
+        worker.n_train_chunk_steps = 3
+        cfg = OmegaConf.create(
+            {
+                "algorithm": {"gamma": 0.99},
+                "env": {
+                    "train": {
+                        "auto_reset": True,
+                        "rollout_epoch": 1,
+                        "max_episode_steps": 1200,
+                    }
+                },
+                "rollout": {},
+            }
+        )
+        worker.algorithm_cfg = cfg.algorithm
+        before = torch.get_rng_state()
+
+        def run(collect_raw):
+            torch.set_rng_state(before)
+            worker.collect_transitions = collect_raw
+            calls = model.backbone.calls
+            joiner = ChunkJoiner(4)
+            output = RolloutOutput(cfg, RolloutGeometry(1, 3, 1, 1))
+            parts = []
+            channel = SimpleNamespace(put=lambda part, **kw: parts.append(part))
+            for i in range(3):
+                sources = [TrajectorySource(TrajectoryKey(0, 0, 0, 0, i), 4)]
+                terms = torch.zeros(4, 16, dtype=torch.bool)
+                terms[0, -1] = True
+                truncs = torch.zeros_like(terms)
+                truncs[3, -1] = i == 1
+                parts.append(
+                    PolicyPart(
+                        sources=sources,
+                        obs={},
+                        output=PolicyOutput(
+                            forward_inputs={}, prev_values=torch.full((4, 1), i / 4)
+                        ),
+                    )
+                )
+                part = EnvPart(
+                    sources=sources,
+                    next_obs=obs,
+                    requires_inference=True,
+                    transition=EnvTransition(
+                        rewards=terms.float(),
+                        dones=terms | truncs,
+                        terminations=terms,
+                        truncations=truncs,
+                    ),
+                    initial_transition=EnvTransition(dones=torch.zeros_like(terms))
+                    if i == 0
+                    else None,
+                )
+                # Only one of the middle chunk's two shards needs a bootstrap.
+                for shard in part.split([2, 2]) if i == 1 else [part]:
+                    worker._publish_env_part(shard, None, None, channel)
+            [(_, trajectory)] = [
+                item
+                for part in parts
+                for chunk in joiner.push(part)
+                for item in output.emit(chunk)
+            ]
+            targets = calculate_adv_and_returns(
+                task_type="embodied",
+                adv_type="gae",
+                reward_type="chunk_level",
+                gamma=0.99,
+                gae_lambda=0.95,
+                rewards=trajectory.rewards,
+                dones=trajectory.dones,
+                values=trajectory.prev_values,
+            )
+            self.assertEqual(model.backbone.calls - calls, 6 if collect_raw else 3)
+            return torch.get_rng_state(), targets["advantages"], targets["returns"]
+
+        reference = run(collect_raw=True)
+        optimized = run(collect_raw=False)
+        for expected, actual in zip(reference, optimized):
+            self.assertTrue(torch.equal(expected, actual))
 
     def test_abort_during_recovery_save_ancestor_tracking_and_ordinary_scope(self):
         """Regression tests for Astra Round-2 Findings 1 & 2 and ordinary-run scope isolation."""
@@ -3290,7 +3437,7 @@ class TestGr00tN1d7F4RGuards(unittest.TestCase):
             self.assertTrue(r2d._reconcile_resume_hold_and_pause())
 
 
-def _oven_rgb_peer(conn, cfg, count, seed, total, record, offset, buffer):
+def _oven_rgb_peer(conn, cfg, count, seed, total, record, offset, buffer, lock_path):
     """Exercise the oven pipe protocol without SAPIEN or a GPU."""
     import numpy as np
 
@@ -3310,6 +3457,7 @@ def _oven_rgb_peer(conn, cfg, count, seed, total, record, offset, buffer):
             "task_descriptions": ["oven"] * count,
         }
 
+    assert lock_path is None
     current, final = _rgb_slots(buffer)
     elapsed = np.zeros(count, dtype=np.int64)
     conn.send(("ready", None))
@@ -3376,7 +3524,93 @@ class TestOvenSharedRGB(unittest.TestCase):
             env.close()
 
 
+def _oven_render_peer(conn, *args):
+    """Run the real worker with a CPU simulator that pauses inside render_images."""
+    import sys
+
+    import numpy as np
+
+    from rlinf.envs.sim.maniskill.r2s2r_oven_env import _oven_subproc_worker
+
+    class Simulator:
+        agent = None
+        base = SimpleNamespace(device="cpu")
+        ticks = 0
+
+        def reset(self, **kwargs):
+            self.ticks = 0
+
+        def step(self, cmd):
+            self.ticks += 1
+            return SimpleNamespace(reason=["running"], done=[False])
+
+        def render_images(self):
+            conn.send("render")
+            assert conn.recv() == "resume"
+            frame = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+            return {"image": frame, "wrist_image": frame}
+
+    sim = Simulator()
+
+    def state(agent):
+        conn.send(("state", sim.ticks))
+        return np.zeros((1, 7))
+
+    modules = {
+        "r2s2r.learn.agent_teacher.bootstrap": SimpleNamespace(
+            make_env=lambda *a, **kw: sim
+        ),
+        "r2s2r.learn.f4r.failure_dr": SimpleNamespace(
+            capture_nominal_camera_state=lambda e: None
+        ),
+        "r2s2r.control.controller": SimpleNamespace(Command=SimpleNamespace),
+        "r2s2r.record.observation": SimpleNamespace(eef_states=state),
+    }
+    with patch.dict(sys.modules, modules):
+        _oven_subproc_worker(conn, *args)
+
+
 class TestOvenCapture(unittest.TestCase):
+    def test_stages_share_render_lock_but_step_independently(self):
+        from rlinf.envs.sim.maniskill import r2s2r_oven_env as oven
+
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "recipe.json").write_text("{}")
+            cfg = {
+                "r2s2r_root": root,
+                "recipe_path": "recipe.json",
+                "subproc_workers": 2,
+                "serialize_subproc_render": True,
+            }
+            stages = []
+            with patch.object(oven, "_oven_subproc_worker", _oven_render_peer):
+                for stage in range(2):
+                    env = oven.R2S2ROvenEnv(cfg, 2, stage, 2, None)
+                    self.addCleanup(env.close)
+                    stages.append(env)
+            path = Path(stages[0]._render_lock_file.name)
+            self.assertEqual(path, Path(stages[1]._render_lock_file.name))
+            first, second = (env._worker_conns[0] for env in stages)
+            for conn in (first, second):
+                conn.send(("chunk_step_final", torch.zeros(1, 16, 7).numpy()))
+                self.assertTrue(conn.poll(5))
+                self.assertEqual(conn.recv(), ("state", 16))
+                if conn is first:
+                    self.assertTrue(first.poll(5))
+                    self.assertEqual(first.recv(), "render")
+            self.assertFalse(second.poll(0.1))
+            first.send("resume")
+            self.assertTrue(second.poll(5))
+            self.assertEqual(second.recv(), "render")
+            second.send("resume")
+            for conn in (first, second):
+                self.assertTrue(conn.poll(5))
+                self.assertEqual(conn.recv()[0], "ok")
+            stages[0].close()
+            self.assertTrue(path.exists())
+            stages[1].close()
+            self.assertFalse(path.exists())
+
     def test_final_only_preserves_terminal_tick_and_skips_intermediate_observations(
         self,
     ):
@@ -3428,6 +3662,8 @@ class TestOvenCapture(unittest.TestCase):
         self.assertEqual(last[4][0]["executed_mask"].sum().item(), 5)
 
     def test_mesh_capture_order_and_lane_local_augmentation(self):
+        import fcntl
+
         try:
             from r2s2r.twin.render.mesh import MeshRenderer
         except ImportError as exc:
@@ -3439,6 +3675,11 @@ class TestOvenCapture(unittest.TestCase):
 
         events = []
 
+        def check_render_lock():
+            if env.batched_render:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
         class Cameras:
             num_envs = 1
 
@@ -3446,9 +3687,11 @@ class TestOvenCapture(unittest.TestCase):
                 self.value = value
 
             def capture_review_cameras(self):
+                check_render_lock()
                 events.append(("capture", self.value))
 
             def readback_review_cameras_gpu(self):
+                check_render_lock()
                 events.append(("read", self.value))
                 return {
                     name: torch.full((1, 3, 4, 3), self.value + i, dtype=torch.uint8)
@@ -3500,7 +3743,10 @@ class TestOvenCapture(unittest.TestCase):
         serial = env._observe_lanes([1, 0])
         events.clear()
         env.batched_render = True
-        batched = env._observe_lanes([1, 0])
+        with tempfile.NamedTemporaryFile() as probe:
+            env._render_lock_path = probe.name
+            batched = env._observe_lanes([1, 0])
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(
             events, [("capture", 48), ("capture", 32), ("read", 48), ("read", 32)]
         )
